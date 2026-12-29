@@ -1,0 +1,791 @@
+import json, tempfile, threading, unittest, urllib.request, urllib.error, io
+import sys, time, subprocess, socket
+from pathlib import Path
+from unittest.mock import patch
+from contextlib import redirect_stdout
+from core import engine as e
+from adapters import clients as c
+import worker
+
+ORDER='【本步单一目标】核对 A 与 B【保护红线】不覆盖【根因定位与施工要求】检查记录【必交验收证据】测试结果\n[DISPATCH]'
+
+class TestWorker(unittest.TestCase):
+    def setUp(self):
+        self.tmp=tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.project=Path(self.tmp.name)/'project'
+        self.project.mkdir()
+        (Path(self.tmp.name)/'runtime').mkdir()
+        self.p=patch.object(e,'DATA',Path(self.tmp.name)/'runtime')
+        self.p.start()
+        self.addCleanup(self.p.stop)
+    def start(self,mode='desktop',n=2):
+        return e.start(mode,'中文任务',str(self.project),n,options=dict(first=False,rules=[]))['id']
+    def reply(self,action='dispatch'):
+        ticket=e.read()['ticket']
+        (e.DATA/(ticket+'.json')).write_text(ORDER if action=='dispatch' else '[ASK_USER] 确认',encoding='utf8')
+        with redirect_stdout(io.StringIO()): worker.bridge(ticket,0)
+        return ticket
+    def test_desktop(self):
+        self.start(n=1)
+        e.step()
+        ticket=self.reply()
+        with self.assertRaises(ValueError): worker.bridge(ticket,0)
+        with patch.object(c,'ask',return_value=('报告','')): e.step()
+        e.step()
+        self.assertIn('报告',e.request(e.read()))
+        self.reply('finish')
+        self.assertEqual(e.read()['state'],'awaiting_user')
+    def test_note_pause(self):
+        key=self.start()
+        e.step()
+        t=e.read()['ticket']
+        e.control(key,'note','修订')
+        e.step()
+        self.assertNotEqual(t,e.read()['ticket'])
+        e.control(key,'pause')
+        e.step()
+        self.assertEqual(e.read()['state'],'paused')
+        e.control(key,'resume')
+        e.step()
+        self.assertIn('修订',e.request(e.read()))
+    def test_continuous(self):
+        key=self.start(n=0)
+        with patch.object(c,'ask',return_value=('报告','')):
+            for _ in range(6):
+                e.step()
+                e.control(key,'reply',ORDER.replace('核对 A','核对 '+str(_)),e.read()['ticket'])
+                e.step()
+        self.assertEqual(e.read()['n'],6)
+        self.assertEqual(e.read()['state'],'awaiting_user')
+        e.control(key,'resume')
+        e.control(key,'stop')
+        e.step()
+        self.assertEqual(e.read()['state'],'paused')
+    def test_resume(self):
+        key=self.start('demo',99)
+        for state in e.RESUMABLE:
+            e.change(lambda j:dict(j,state=state))
+            e.control(key,'resume','补充'+state,limit=0)
+            self.assertEqual(e.read()['state'],'ready')
+        e.control(key,'stop')
+        other=self.start('demo')
+        e.control(other,'pause')
+        e.control(key,'resume','旧任务')
+        self.assertEqual(e.read()['id'],key)
+        self.assertIn('补充failed',e.request(e.read()))
+        self.assertIn('旧任务',e.request(e.read()))
+    def test_restart(self):
+        self.start()
+        with self.assertRaises(ValueError): self.start()
+        e.change(e.recover)
+        e.step()
+        self.assertEqual(e.read()['state'],'failed')
+    def test_memory(self):
+        long='长'*15000+'完整尾部'
+        with patch.object(c,'binary',return_value='fake'),patch.object(c,'ask',
+          side_effect=[('初检'+ORDER,'cid'),(long,''),('复查'+ORDER,'cid'),('回应','')]) as ask:
+            key=self.start('cli',0)
+            e.control(key,'note','要求一')
+            for _ in range(4):e.step()
+            self.assertEqual(ask.call_args_list[2].kwargs['conversation'],'cid')
+            for text in ['初检',long,'复查','要求一']:
+                self.assertIn(text,ask.call_args.args[1])
+        folder=e.directory(e.read())
+        self.assertIn(long,(folder/'transcript.md').read_text('utf8'))
+        self.assertIn('完整尾部',(folder/'summary.md').read_text('utf8'))
+        self.assertTrue(any(x['msg']==long for x in e.read()['log']))
+    def test_flags(self):
+        for access,mode in [('read-only','plan'),('workspace-write','auto')]:
+            a,b=c.arguments('agy','a','x'*100000,e.DATA,access,'cid','f')
+            self.assertLess(len(a[-1]),6000)
+            self.assertEqual(a[a.index('--mode')+1],mode)
+            for opt in ['--sandbox','--conversation','--add-dir','cid']:
+                self.assertIn(opt,a)
+            self.assertNotIn('--disable-slash-commands',a)
+            a,b=c.arguments('codex','c','输入',e.DATA,access,'','f')
+            self.assertEqual(a[a.index('-s')+1],access)
+            self.assertIn('-o',a)
+            self.assertEqual(a[-1],'-')
+            self.assertEqual(b.decode(),'输入')
+    def fake(self,code):
+        for name,value in [('binary',lambda _:sys.executable),
+                           ('arguments',lambda *a:([sys.executable,'-c',code,str(a[6]),a[5]],b''))]:
+            p=patch.object(c,name,value)
+            p.start()
+            self.addCleanup(p.stop)
+    def test_fallback(self):
+        self.fake("""import sys
+if sys.argv[-1]:
+    print('resume invalid token=abc',file=sys.stderr)
+    sys.exit(2)
+print('noise ```json\\n{"response":"OK","conversation_id":"new"}\\n``` tail')""")
+        self.start('cli')
+        e.change(lambda j:dict(j,conversation='expired'))
+        e.step()
+        j=e.read()
+        self.assertEqual(j['conversation'],'new')
+        self.assertEqual(j['log'][-1]['msg'],'OK')
+        self.assertIn('resume invalid',str(j))
+        self.assertNotIn('token=abc',str(j))
+    def test_markdown_and_final(self):
+        self.fake("""import sys,pathlib
+print('markdown {bad json')
+pathlib.Path(sys.argv[1]).write_text('clean',encoding='utf8') if not sys.argv[2] else None""")
+        self.start('cli')
+        e.change(lambda j:dict(j,conversation='id'))
+        e.step()
+        self.assertIn('markdown',e.read()['log'][-1]['msg'])
+        e.control(e.read()['id'],'resume','检查',target='executor')
+        e.step()
+        self.assertEqual('clean',e.read()['log'][-1]['msg'])
+    def test_tree(self):
+        child=f"import socket,time,pathlib;s=socket.socket();s.bind(('127.0.0.1',0));s.listen();pathlib.Path({str(e.DATA/'port')!r}).write_text(str(s.getsockname()[1]));time.sleep(30)"
+        self.fake(f"import subprocess,sys,time;subprocess.Popen([sys.executable,'-c',{child!r}]);time.sleep(30)")
+        key=self.start('cli',0)
+        for action,state in [('interrupt','paused'),('stop','paused')]:
+            f=e.DATA/'port'
+            f.unlink(missing_ok=True)
+            t=threading.Thread(target=e.step,daemon=True)
+            t.start()
+            try:
+                for _ in range(150):
+                    if f.exists() and f.stat().st_size:break
+                    time.sleep(.03)
+                port=int(f.read_text())
+                with socket.create_connection(('127.0.0.1',port),timeout=.5): pass
+                self.assertTrue(c.activity(e.read()['ticket'])['pid'])
+            finally:
+                start=time.monotonic()
+                e.control(key,action)
+                t.join(1.9)
+            duration=time.monotonic()-start
+            print('tree',action,round(duration,3),'s')
+            self.assertLess(duration,1)
+            self.assertFalse(t.is_alive())
+            self.assertEqual(e.read()['state'],state)
+            with self.assertRaises(OSError): socket.create_connection(('127.0.0.1',port),timeout=.2)
+            e.control(key,'resume')
+    def test_stop_retry(self):
+        self.fake('import sys;sys.exit(4)')
+        key=self.start('cli')
+        t=threading.Thread(target=e.step)
+        t.start()
+        for _ in range(100):
+            if '退避' in c.activity(e.read()['ticket'])['phase']: break
+            time.sleep(.02)
+        e.control(key,'stop')
+        t.join(1)
+        self.assertFalse(t.is_alive())
+        self.assertEqual(e.read()['state'],'paused')
+    def test_health(self):
+        with patch.object(c,'CACHE',{}),patch.object(c,'login',return_value='已登录') as login:
+            c.status()
+            c.status()
+            self.assertEqual(login.call_count,2)
+            c.status(True)
+            self.assertEqual(login.call_count,4)
+    def test_login(self):
+        with patch.object(c,'binary',return_value='fake'),patch.object(subprocess,'Popen') as launch:
+            p=launch.return_value
+            p.returncode=0
+            p.communicate.return_value=(b'Authorized',b'')
+            self.assertEqual(c.login('codex'),'已登录')
+            self.assertEqual(launch.call_args.args[0],['fake','login','status'])
+            p.communicate.return_value=(b'not logged in',b'')
+            self.assertNotEqual(c.login('agy'),'已登录')
+            self.assertEqual(launch.call_args.args[0],['fake','login','--status'])
+    def test_soft_pause(self):
+        key=self.start()
+        e.step()
+        self.reply()
+        def reply(*args,**kwargs):
+            e.control(key,'pause')
+            return '保留本轮结果',''
+        with patch.object(c,'ask',side_effect=reply): e.step()
+        self.assertEqual(e.read()['state'],'paused')
+        self.assertEqual(e.read()['log'][-1]['msg'],'保留本轮结果')
+    def test_old_job(self):
+        key=self.start()
+        db=e.connect()
+        old=dict(id=key,mode='desktop',state='held',role='agy',goal='旧目标',folder=str(e.DATA),
+                 limit=4,n=1,ticket='',log=[dict(who='codex',msg='上次意见',at='old')])
+        db.execute('UPDATE jobs SET body=?',(json.dumps(old),))
+        db.close()
+        e.control(key,'resume','追加',limit=0)
+        self.assertIn('上次意见',e.request(e.read()))
+        self.assertEqual(e.read()['access'],'read-only')
+    def test_quoted_path_and_metadata(self):
+        for quote in ("'",'"'):
+            path=f'   {quote} {e.DATA} {quote}   '
+            key=e.start('desktop','两个模型核对项目第一个阶段的实际进展和缺失证据并且提出建议',path)['id']
+            e.step()
+            snap=e.dashboard(key)
+            self.assertEqual(snap['job']['folder'],str(e.DATA.resolve()))
+            self.assertGreater(snap['job']['turn_since'],0)
+            self.assertEqual(len(snap['cards'][0]['title']),25)
+            self.assertTrue(snap['cards'][0]['title'].endswith('…'))
+            self.assertTrue(snap['cards'][0]['updated'])
+            after=snap['job']['log'][-1]['seq']
+            self.assertFalse(e.dashboard(key,after)['job']['log'])
+            e.control(key,'note','收到增量')
+            self.assertEqual(e.dashboard(key,after)['job']['log'][0]['msg'],'收到增量')
+            with self.assertRaises(ValueError): e.delete_stopped(key)
+            e.control(key,'stop')
+            safe=e.directory(e.read())/'my-notes.md'
+            safe.write_text('keep')
+            e.delete_stopped(key)
+            self.assertTrue(safe.exists())
+            self.assertFalse((safe.parent/'transcript.md').exists())
+            self.assertIsNone(e.read(key))
+
+    def test_inline_context(self):
+        latest='A'*1500+'B'*90000+'阶段摘要'+'Z'*1996
+        with patch.object(c,'binary',return_value='fake'),patch.object(c,'ask',
+              side_effect=[('first'+ORDER,'cid'),(latest,''),('again','cid')]) as ask:
+            key=self.start('cli',0)
+            e.control(key,'note','第一条')
+            e.step()
+            self.assertIn('第一条',ask.call_args.args[1])
+            e.step()
+            e.control(key,'note','核对最后一张图')
+            e.step()
+            brief=ask.call_args.args[1]
+            folder=e.directory(e.read())
+            args,_=c.arguments('agy','test',brief,folder,'read-only','cid','f')
+            short=args[args.index('-p')+1]
+            for part in ('当前为第 2 轮',str(folder/'context.md'),str(folder/'transcript.md'),
+                         '核对最后一张图',latest[:1500],latest[-2000:]):
+                self.assertIn(part,short)
+            self.assertNotIn('B'*100,short)
+            self.assertNotIn('第一条',short)
+            self.assertIn(latest,(folder/'context.md').read_text('utf8'))
+            self.assertLess(len(short),6000)
+            job=e.read()
+            job['notes'].append('大量要求'*10000+'新增要求末尾')
+            text=c.agy_brief(job,folder,'x'*4000)
+            self.assertIn('x'*4000,text)
+            self.assertIn('新增要求末尾',text)
+            self.assertLess(len(text),6000)
+
+    def test_resume_preserves_range(self):
+        key=self.start('demo',5)
+        e.change(lambda j:dict(j,state='done',n=5))
+        e.control(key,'resume')
+        self.assertEqual(e.read()['limit'],10)
+        e.control(key,'stop')
+        e.control(key,'resume',limit=0)
+        self.assertEqual(e.read()['limit'],0)
+
+    def test_http(self):
+        http=worker.ThreadingHTTPServer(('127.0.0.1',0),worker.Handler)
+        threading.Thread(target=http.serve_forever,daemon=True).start()
+        self.addCleanup(http.server_close)
+        self.addCleanup(http.shutdown)
+        url='http://127.0.0.1:'+str(http.server_port)
+        def get(path): return urllib.request.urlopen(url+path,timeout=4).read()
+        self.assertIn(b'NeonDragonWorker',get('/'))
+        self.assertNotIn('unsafe-inline',urllib.request.urlopen(url+'/').headers['Content-Security-Policy'])
+        self.assertNotIn(b'innerHTML',get('/app.js'))
+        snap=json.loads(get('/desk'))
+        self.assertFalse(snap['cards'])
+        def post(path,body):
+            req=urllib.request.Request(url+path,json.dumps(body).encode(),{'X-Worker':snap['token']})
+            return json.load(urllib.request.urlopen(req))
+        with patch.object(worker,'pick_folder',return_value=str(e.DATA)):
+            self.assertEqual(post('/pick-folder',{})['folder'],str(e.DATA))
+        self.assertEqual(post('/validate-folder',{'folder':'  "'+str(e.DATA)+'" '})['folder'],str(e.DATA.resolve()))
+        with self.assertRaises(urllib.error.HTTPError): post('/validate-folder',{'folder':'bad'})
+        with self.assertRaises(urllib.error.HTTPError): urllib.request.urlopen(url+'/pick-folder',b'{}')
+        for path in ('/style.css','/app.js'):self.assertGreater(len(get(path)),100)
+        with self.assertRaises(urllib.error.HTTPError):get('/runtime/worker.db')
+        self.assertIn(b'NeonDragonWorker',urllib.request.urlopen(url.replace('127.0.0.1','localhost')).read())
+        body=json.dumps(dict(action='start',goal='演示',folder='',mode='demo',limit=2)).encode()
+        with self.assertRaises(urllib.error.HTTPError): urllib.request.urlopen(url+'/action',body)
+        req=urllib.request.Request(url+'/action',body,{'X-Worker':json.loads(get('/state'))['token']})
+        urllib.request.urlopen(req).close()
+        with patch.object(threading.Event,'wait',return_value=False):
+            e.step()
+            self.assertEqual(e.read()['state'],'awaiting_user')
+            e.control(e.read()['id'],'approve')
+            for _ in range(3): e.step()
+        j=json.loads(get('/state'))['job']
+        self.assertEqual((j['state'],j['n']),('idle',1))
+        self.assertEqual(json.loads(get('/history/'+j['id']))['goal'],'演示')
+        self.assertIn('rules',post('/discover-context',dict(folder=str(self.project))))
+        urlbase='/project-media?job='+j['id']+'&path='
+        image=e.directory(j)/'画 面.png'
+        image.write_bytes(b'picture')
+        for path in (image.as_uri(),'./'+image.name,str(image)):
+            with urllib.request.urlopen(url+urlbase+urllib.parse.quote(path)) as resp:
+                self.assertEqual(resp.read(),b'picture')
+                self.assertEqual(resp.headers['Content-Type'],'image/png')
+                self.assertEqual(resp.headers['X-Content-Type-Options'],'nosniff')
+        outside=image.parent.parent/'other.png'
+        outside.write_bytes(b'private')
+        for path in ('../other.png',str(outside),'transcript.md','file://remote/share.png','a/../'+image.name):
+            with self.assertRaises(urllib.error.HTTPError): get(urlbase+urllib.parse.quote(path))
+
+
+    def test_quotas(self):
+        from adapters import catalog as cat
+        models=cat.agy_models('Fetching...\ngemini-high\tNeon (High)\ngemini-low\tNeon (Low)\nauto\tOrchestrator (Neon)\n')
+        self.assertEqual(models[0]['variants'],dict(low='gemini-low',high='gemini-high'))
+        self.assertEqual(models[1]['variants'],{'':'auto'})
+        rows=cat.agy_usage('noise\nA\tWeekly Limit Remaining\t91%\t2026-12-29T11:58:26Z\nB\tFive Hour Limit Remaining\t100%\t')
+        self.assertEqual([(r['minutes'],r['left'],r['reset']) for r in rows],
+                         [(10080,91,1798545506),(300,100,None)])
+        self.assertEqual(cat.codex_usage(dict(rateLimits={'credits':{'unlimited':True}}))['credits'],'无限')
+
+    def test_rpc(self):
+        from adapters import catalog as cat
+        program="""import sys,json
+def read():
+    return json.loads(sys.stdin.readline())
+def send(i,**params):
+    print(json.dumps(dict(id=i,result=params)),flush=True)
+assert read()['method']=='initialize'
+print('not json',flush=True)
+send(1)
+assert read()['method']=='initialized'
+assert read()['method']=='model/list'
+assert read()['method']=='account/rateLimits/read'
+send(3,rateLimits=dict(primary=dict(usedPercent=3,windowDurationMins=10080,resetsAt=42),
+    secondary=dict(usedPercent=105,windowDurationMins=300),planType='pro',
+    credits=dict(hasCredits=True,balance='458.950000')))
+send(2,data=[dict(id='astra',displayName='Astra',isDefault=True,defaultReasoningEffort='high',
+    supportedReasoningEfforts=[dict(reasoningEffort='ultra')])],nextCursor='next')
+page=read()
+assert page['params']['cursor']=='next'
+send(page['id'],data=[dict(id='other')])
+"""
+        with subprocess.Popen([sys.executable,'-c',program],stdin=subprocess.PIPE,stdout=subprocess.PIPE) as p:
+            result=cat.rpc(p)
+        self.assertEqual([r['left'] for r in result['usage']['windows']],[97,0])
+        self.assertEqual(result['usage']['credits'],'458.95')
+        self.assertEqual(result['usage']['windows'][0]['reset'],42)
+        self.assertEqual(result['models'][0]['levels'],['ultra'])
+        self.assertEqual(result['models'][1]['id'],'other')
+
+    def test_cache(self):
+        from adapters import catalog as cat
+        with patch.object(cat,'CACHE',{}),patch.object(cat,'agy',return_value=[]) as agy,patch.object(cat,'codex',return_value={}) as codex:
+            cat.get()
+            cat.get()
+            self.assertEqual(agy.call_count,2)
+            cat.invalidate()
+            cat.get()
+            codex.assert_called_with(False,True)
+            self.assertEqual(agy.call_count,3)
+            cat.get(True)
+            codex.assert_called_with(True,True)
+
+    def test_hot_switch(self):
+        before={'agy_model':'gemini-4-neon-high','codex_model':'astra','codex_effort':'medium'}
+        after={'agy_model':'gemini-4-carbon-low','codex_model':'sol','codex_effort':'ultra'}
+        with patch.object(c,'binary',return_value='fake'):
+            key=e.start('cli','check',str(self.project),options=dict(first=False),models=before)['id']
+        def respond(role,*args,**kwargs):
+            opts=kwargs['settings']
+            flags,_=c.arguments(role,'tool','p',e.DATA,'read-only',kwargs['conversation'],'f',opts)
+            if role=='agy' and opts['agy_model']==before['agy_model']:
+                self.assertIn('gemini-4-neon-high',flags)
+                self.assertNotIn('--effort',flags)
+                e.control(key,'configure',models=after)
+                return 'old'+ORDER,'stale'
+            if role=='codex':
+                self.assertIn('sol',flags)
+                self.assertIn('model_reasoning_effort="ultra"',flags)
+            else:
+                self.assertNotIn('--conversation',flags)
+                self.assertIn('gemini-4-carbon-low',flags)
+            return 'new'+ORDER,'next'
+        with patch.object(c,'ask',side_effect=respond):
+            e.step()
+            self.assertFalse(e.read()['conversation'])
+            e.step()
+            e.step()
+        log=[(x['model'],x['effort']) for x in e.read()['log'] if x['who'] in ('agy','codex')]
+        self.assertEqual(log,[('gemini-4-neon-high','high'),('sol','ultra'),('gemini-4-carbon-low','low')])
+        e.control(key,'pause')
+        e.control(key,'resume',models={'agy_effort':'xhigh'})
+        self.assertFalse(e.read()['conversation'])
+        flags,_=c.arguments('agy','a','p',e.DATA,'read-only','','f',e.read()['settings'])
+        self.assertIn('--effort',flags)
+        self.assertIn('xhigh',flags)
+
+    def test_rebuild_notes(self):
+        j=dict(n=2,access='read-only',notes=['old note','new note'],seen_notes=1,conversation='a',goal='g')
+        self.assertNotIn('old note',c.agy_brief(j,e.DATA,''))
+        self.assertIn('old note',c.agy_brief(dict(j,conversation=''),e.DATA,''))
+
+    def test_delete_inactive(self):
+        for state in e.RESUMABLE:
+            key=self.start('demo')
+            e.change(lambda j:dict(j,state=state))
+            e.delete_stopped(key)
+            self.assertNotIn(key,e.history())
+
+    def test_markdown_table(self):
+        import shutil
+        node=shutil.which('node')
+        if not node: self.skipTest('Optional JS test requires node')
+        script=(e.ROOT/'web/app.js').read_text('utf8')
+        code=script[script.index('const make='):script.index('function set(')]
+        code+=script[script.index('function inline('):script.index('function traceView(')]
+        code+="""
+const assert=require('assert')
+const document={
+ createElement:tag=>({tag,children:[],append(...nodes){this.children.push(...nodes)}}),
+ createTextNode:text=>({tag:'#text',text})
+}
+const el=markdown('| First | Last |\\n| --- | ---: |\\n| **ok** | <img src=x onerror=alert(1)> |')
+const table=el.children[0].children[0]
+assert.equal(table.tag,'table')
+assert.equal(table.children[0].tag,'thead')
+const row=table.children[1].children[0]
+assert.equal(row.children[1].children[0].tag,'#text')
+assert.equal(row.children[1].children[0].text,'<img src=x onerror=alert(1)>')
+assert.equal(row.children[0].children[1].tag,'strong')
+const mediaUrl=p=>'/project-media?job=abc&path='+encodeURIComponent(p)
+const rendered=JSON.stringify(markdown('![old](./A.png)\\n|a|b|\\n|---|---|\\n|![x](B.png)|![y](C.png)|'))
+assert.equal((rendered.match(/"tag":"img"/g)||[]).length,3)
+assert(rendered.includes('/project-media?job=abc&path=.%2FA.png'))
+for(const input of ['![test](javascript:alert(1))','![x](https://example.org/a.png)','![x](data:image/png,bad)'])
+ assert(!JSON.stringify(markdown(input)).includes('"tag":"img"'))
+const ref=markdown('[arm](file:///C:/A%20B/arm.png)')
+assert.equal(ref.children[0].children.find(x=>x.tag==='button').title.split(String.fromCharCode(92)).join('/'),'C:/A B/arm.png')
+assert(!JSON.stringify(markdown('[x](javascript:alert(1))')).includes('"tag":"a"'))
+"""
+        subprocess.run([node,'-'],input=code.encode(),check=True)
+
+
+    def test_stream_codex(self):
+        live=c.Live()
+        for kind in ['thread.started','turn.started']: live.feed(dict(type=kind))
+        for phase in ('started','updated','completed'):
+            live.feed(dict(type='item.'+phase,item=dict(type='command_execution',id='one',command='dir',
+                exit_code=0,aggregated_output='\x1b[32mhello\npassword=secret-value')))
+        live.feed(dict(type='item.completed',item=dict(type='reasoning',text='public progress')))
+        live.feed(dict(type='item.completed',item=dict(type='file_change',changes=[dict(path='file.txt',kind='add')])))
+        live.feed(dict(type='item.completed',item=dict(type='mcp_tool_call',tool='read',arguments={'name':'arm'})))
+        live.feed(dict(type='item.completed',item=dict(type='web_search',query='test')))
+        live.feed(dict(type='item.completed',item=dict(type='agent_message',text='result')))
+        snap=live.snapshot()
+        self.assertEqual(snap['text'],'result')
+        self.assertEqual(sum(x['kind']=='命令' for x in snap['steps']),1)
+        self.assertNotIn('secret-value',str(snap))
+        self.assertIn('file.txt',str(snap))
+        self.assertIn('public progress',str(snap))
+        self.assertIn('--json',c.arguments('codex','a','x',e.DATA,'read-only','','f')[0])
+
+    def test_stream_agy(self):
+        live=c.Live()
+        live.feed(dict(event='init',init=dict(conversation_id='cid')))
+        live.feed(dict(event='step_update',step_update=dict(step_index=0,step_type='thinking',text_delta='private content')))
+        live.feed(dict(event='step_update',step_update=dict(step_index=1,tool_name='Read',
+            tool_info=dict(parameters={'Path':'foo'},output='bar'))))
+        live.feed(dict(event='command_result',command_result=dict(command='dir',exit_code=0,stdout='files')))
+        for t in ('foo','bar'):
+            live.feed(dict(event='step_update',step_update=dict(step_index=2,text_delta=t)))
+        self.assertEqual(live.snapshot()['text'],'foobar')
+        self.assertEqual(live.cid,'cid')
+        self.assertNotIn('private content',str(live.snapshot()))
+        self.assertIn('files',str(live.snapshot()))
+        self.assertEqual(live.feed(dict(event='result',result=dict(response='final')))['response'],'final')
+        self.assertIn('stream-json',c.arguments('agy','a','x',e.DATA,'read-only','','f')[0])
+
+    def test_live_stop_resume(self):
+        self.fake("""import json,sys,time,subprocess
+child=subprocess.Popen([sys.executable,'-c','import time;time.sleep(30)'])
+print(json.dumps(dict(event='init',conversation_id='saved-session')),flush=True)
+print(json.dumps(dict(event='step_update',step_update=dict(step_index=1,tool_name='Read',
+    tool_info=dict(parameters=dict(Path='arm.blend'),output='bone 75')))),flush=True)
+for i in range(250): print('noise'*150,file=sys.stderr)
+print(json.dumps(dict(event='step_update',step_update=dict(step_index=2,text_delta='partial answer'))),flush=True)
+time.sleep(30)""")
+        key=self.start('cli',0)
+        t=threading.Thread(target=e.step)
+        t.start()
+        try:
+            for _ in range(100):
+                j=e.dashboard(key)['job']
+                if j.get('live',{}).get('text') and e.read()['conversation']=='saved-session': break
+                time.sleep(.03)
+            self.assertEqual(j['live']['text'],'partial answer')
+            self.assertIn('arm.blend',str(j['live']['steps']))
+            self.assertEqual(e.read()['conversation'],'saved-session')
+        finally:
+            now=time.monotonic()
+            e.control(key,'stop')
+            t.join(.9)
+        elapsed=time.monotonic()-now
+        print('live stop',round(elapsed,3))
+        self.assertLess(elapsed,1)
+        self.assertFalse(t.is_alive())
+        j=e.read()
+        self.assertEqual((j['state'],j['role'],j['n']),('paused','agy',0))
+        reports=[x for x in j['log'] if x['interrupted']]
+        self.assertEqual(len(reports),1)
+        self.assertIn('partial answer',reports[0]['msg'])
+        self.assertIn('bone 75',str(reports[0]['trace']))
+        self.assertIn('arm.blend',(e.directory(j)/'transcript.md').read_text('utf8'))
+        e.control(key,'resume','review shoulder')
+        with patch.object(c,'ask',return_value=('complete','cid')): e.step()
+        text=(e.directory(j)/'context.md').read_text('utf8')
+        for word in ['review shoulder','partial answer','arm.blend','bone 75']: self.assertIn(word,text)
+
+
+    def cli(self,goal='audit',**cfg):
+        with patch.object(c,'binary',return_value='fake'):
+            return e.start('cli',goal,str(self.project),access='workspace-write',options=cfg)['id']
+
+    def turn(self,answer,test=False,image=False):
+        def fake(role,prompt,cwd,**kw):
+            live=c.ACTIVE[kw['ticket']]['live']
+            if test: live.feed(dict(type='item.completed',item=dict(type='command_execution',command='pytest',exit_code=0,id='c')))
+            if image: live.feed(dict(type='item.completed',item=dict(type='view_image',path='a.png',id='i')))
+            return answer,role+'-id'
+        with patch.object(c,'ask',side_effect=fake) as m: e.step()
+        self.assertTrue(m.called,e.read()['log'][-1])
+        return m.call_args
+
+    def test_gate_and_switch(self):
+        k=self.cli(dispatcher='codex')
+        a=self.turn(ORDER)
+        self.assertEqual(a.args[0],'codex')
+        self.assertEqual(Path(a.args[2]),e.directory(e.read())/'dispatch')
+        self.assertNotIn(str(self.project),a.kwargs['settings']['mounts'])
+        self.assertEqual(e.read()['state'],'awaiting_user')
+        with self.assertRaises(ValueError): e.control(k,'resume','edit',target='executor')
+        e.control(k,'approve')
+        b=self.turn(ORDER)
+        self.assertIn('批准',b.args[1])
+        self.assertEqual(b.kwargs['conversation'],'codex-id')
+        self.assertNotIn('总目标',b.args[1])
+        a=self.turn('{"action":"ASK_USER","summary":"which file"}')
+        self.assertEqual(a.args[0],'agy')
+        self.assertEqual(Path(a.args[2]),self.project)
+        self.assertEqual(a.kwargs['access'],'workspace-write')
+        self.assertEqual(e.read()['reason'],'which file')
+        self.assertEqual(e.read()['n'],0)
+
+    def test_guard(self):
+        k=self.cli(first=False)
+        (self.project/'old').write_text('old')
+        def tamper(*args,**kw):
+            (self.project/'old').unlink()
+            (self.project/'new').write_text('new')
+            return ORDER,'cid'
+        with patch.object(c,'ask',side_effect=tamper): e.step()
+        j=e.read()
+        self.assertEqual(j['state'],'awaiting_user')
+        self.assertEqual(j['role'],'agy')
+        for s in ['越权','old','new']: self.assertIn(s,j['log'][-1]['msg'])
+        e.control(k,'resume','check')
+        with patch.object(c,'ask',side_effect=lambda *a,**kw: ((self.project/'new').write_text('changed'),1/0)): e.step()
+        self.assertIn('越权',e.read()['reason'])
+
+    def test_decisions(self):
+        for a in e.room.ACTIONS:
+            for tag in ('['+a+']','NDW-DECISION: '+a,'【'+a+'】',chr(96)*3+'ndw-decision\n{"action":"'+a.lower()+'",}\n'+chr(96)*3):
+                self.assertEqual(e.room.decision('hello\n'+tag)[0],a)
+        self.assertFalse(e.room.decision('bad {"action":null}')[0])
+        self.assertFalse(e.room.contract('【本步单一目标】abc'))
+        k=self.cli('验图',first=False)
+        self.turn('[COMPLETE]',True,True)
+        self.assertEqual(e.read()['state'],'awaiting_user')
+        e.control(k,'resume','go')
+        self.turn(ORDER)
+        self.turn('deliver')
+        self.turn('[COMPLETE]',True)
+        self.assertEqual(e.read()['state'],'awaiting_user')
+        e.control(k,'approve')
+        self.turn('[COMPLETE]',True,True)
+        self.assertEqual(e.read()['state'],'idle')
+        e.control(k,'resume','new')
+        self.assertFalse(e.read()['worked'])
+        self.turn('[MILESTONE] review')
+        self.assertEqual(e.read()['state'],'awaiting_user')
+        e.control(k,'configure',options=dict(first=False,milestone=False,cap=2))
+        e.control(k,'approve')
+        self.turn('[MILESTONE]')
+        self.assertEqual(e.read()['state'],'ready')
+        self.turn(ORDER)
+        self.assertIn('连续自动推进 2',e.read()['reason'])
+
+    def test_mounts(self):
+        home=self.project.parent
+        rule=home/'AGENTS.md'
+        rule.write_text('do not overwrite')
+        paths=[]
+        for group in ('.codex','.agents','.agent','.gemini/config'):
+            f=home/group/'skills/tool/SKILL.md'
+            f.parent.mkdir(parents=True)
+            f.write_text('---\nname: audit\ndescription: inspect mesh\n---\nrun check')
+            paths.append(str(f))
+        with patch.object(Path,'home',return_value=home):
+            found=e.room.discover(self.project)
+            self.assertEqual(set(paths),{x['path'] for x in found['skills']})
+            self.assertEqual(found['skills'][0]['description'],'inspect mesh')
+            self.cli(first=False,skills=paths[:1],refs=[str(home/'.agent')])
+        for answer in [ORDER,'report']:
+            call=self.turn(answer)
+            mounts=list(map(Path,call.kwargs['settings']['mounts']))
+            self.assertIn('do not overwrite',(mounts[0]/'RULES.md').read_text())
+            self.assertIn('run check',(mounts[0]/'SKILLS.md').read_text())
+            self.assertEqual(len(mounts),1)
+            self.assertNotIn(Path(paths[0]).parent,mounts)
+            self.assertIn(str(home/'.agent'),(mounts[0]/'SKILLS.md').read_text('utf8'))
+        self.assertNotEqual(mounts[0],e.directory(e.read())/'dispatch')
+
+    def test_resume_codex(self):
+        live=c.Live()
+        live.feed(dict(type='thread.started',thread_id='t-1'))
+        self.assertEqual(live.cid,'t-1')
+        flags,_=c.arguments('codex','codex','delta',e.DATA,'workspace-write',live.cid,'final',
+                            dict(mounts=['a','b'],codex_model='m',codex_effort='high'))
+        self.assertEqual(flags[:9],['codex','-s','workspace-write','--add-dir','a','--add-dir','b','exec','resume'])
+        self.assertEqual(flags[-2:],['t-1','-'])
+        self.assertNotIn('--color',flags)
+        self.fake("""import sys,pathlib
+if sys.argv[-1]: sys.exit(2)
+print('{"type":"thread.started","thread_id":"fresh"}')
+pathlib.Path(sys.argv[1]).write_text('[ASK_USER]')""")
+        self.cli(dispatcher='codex')
+        e.change(lambda j:dict(j,thread_id='expired'))
+        e.step()
+        self.assertEqual(e.read()['thread_id'],'fresh')
+        self.assertEqual(e.read()['state'],'awaiting_user')
+
+    def test_steer(self):
+        key=self.cli(first=False)
+        def steer(*args,**kw):
+            live=c.ACTIVE[kw['ticket']]['live']
+            live.feed(dict(type='item.completed',item=dict(type='agent_message',id='a',text='partial')))
+            e.control(key,'steer','correct now',target='executor')
+            return 'late','expired'
+        with patch.object(c,'ask',side_effect=steer): e.step()
+        j=e.read()
+        self.assertEqual((j['role'],j['state']),('codex','ready'))
+        self.assertTrue(j['log'][-2]['trace'])
+        self.assertIn('群主插话截停',j['log'][-2]['msg'])
+        self.assertIn('partial',j['log'][-2]['msg'])
+        self.assertEqual(j['log'][-1]['msg'],'correct now')
+        self.assertIn('correct now',self.turn('report').args[1])
+        self.assertEqual(e.read()['role'],'agy')
+
+    def test_queue_direct_and_repeat(self):
+        k=self.cli(first=False)
+        def queued(*a,**kw):
+            e.control(k,'note','explain',target='dispatcher')
+            return ORDER,'session'
+        with patch.object(c,'ask',side_effect=queued): e.step()
+        self.assertTrue(e.read()['direct'])
+        self.assertIn('explain',self.turn(ORDER).args[1])
+        self.assertEqual(e.read()['state'],'awaiting_user')
+        e.control(k,'resume','recheck')
+        for _ in range(2):
+            self.turn(ORDER)
+            self.turn('returned')
+        self.turn(ORDER)
+        self.assertIn('连续派单',e.read()['reason'])
+
+    def test_no_project_clone(self):
+        ref=self.project.parent/'external'
+        ref.mkdir()
+        (ref/'SKILL.md').write_text('example')
+        for root in (self.project,ref):
+            with (root/'large.blend').open('wb') as f: f.truncate(22*1024*1024)
+        self.cli(first=False,refs=[str(ref)],skills=[str(ref/'SKILL.md')])
+        with patch('core.room.shutil.copy2',side_effect=AssertionError('unexpected clone')):
+            args=self.turn(ORDER)
+        base=e.directory(e.read())
+        self.assertEqual(Path(args.args[2]),self.project)
+        self.assertEqual(args.kwargs['access'],'read-only')
+        flags,_=c.arguments('agy','agy','test',base,args.kwargs['access'],'','out',args.kwargs['settings'])
+        self.assertIn('--sandbox',flags)
+        self.assertEqual(flags[flags.index('--mode')+1],'plan')
+        self.assertEqual(args.kwargs['settings']['mounts'],[str(base/'dispatch')])
+        self.assertFalse((base/'inputs/project').exists())
+        self.turn('report')
+        self.assertFalse(list(base.rglob('*.blend')))
+
+    def test_codex_model_reset(self):
+        k=self.cli(first=False)
+        self.turn(ORDER)
+        self.turn('checked')
+        self.assertEqual(e.read()['thread_id'],'codex-id')
+        e.control(k,'configure',models=dict(codex_model='new-model'))
+        self.assertFalse(e.read()['thread_id'])
+        self.assertEqual(e.read()['conversation'],'agy-id')
+
+
+
+    def test_agy_completion_events(self):
+        self.cli('验图并运行测试',first=False)
+        self.turn(ORDER)
+        self.turn('交付 ![result](./Views/a.png)')
+        def respond(*a,**kw):
+            live=c.ACTIVE[kw['ticket']]['live']
+            live.feed(dict(event='step_update',step_update=dict(step_index=1,state='DONE',
+                tool_info=dict(name='read_file',parameters=dict(path='Views/a.png')))))
+            live.feed(dict(event='step_update',step_update=dict(step_index=2,state='completed',
+                tool_name='run_command',output='OK\nCommand exited with code 0.')))
+            return '[COMPLETE]','agy-id'
+        with patch.object(c,'ask',side_effect=respond): e.step()
+        j=e.read()
+        self.assertEqual(j['state'],'idle')
+        image,command=j['log'][-1]['trace']
+        self.assertEqual(command['code'],0)
+        for path in ['x.PNG','x.jpg','x.jpeg','x.webp','x.gif','x.bmp','ImageOptions']:
+            self.assertTrue(e.verified(j,[dict(image,detail=path),dict(command,code=None,state='DONE',output='OK')]))
+        for bad in [dict(command,code=1),dict(command,code=None,output='Command exited with code 2.'),
+                    dict(command,state='failed'),dict(command,state='running')]:
+            self.assertFalse(e.verified(j,[image,bad]))
+        self.assertFalse(e.verified(j,[dict(image,detail='a.md'),command]))
+        self.assertTrue(e.verified(dict(goal='只读讨论',notes=[]),[dict(image,detail='readme.md')]))
+        self.assertFalse(e.verified(j,[]))
+
+    def test_delete_owned_trees(self):
+        key=self.start('demo')
+        e.control(key,'stop')
+        root=e.directory(e.read())
+        safe=self.project/'original'
+        safe.write_text('keep')
+        for rel in ['dispatch/probe.py','inputs/project/sub/old.blend','inputs/messages/context.md']:
+            f=root/rel
+            f.parent.mkdir(parents=True,exist_ok=True)
+            f.write_text('old')
+        linked=e.room.linked
+        with patch.object(e.room,'linked',side_effect=lambda p:p.name=='sub' or linked(p)):
+            with self.assertRaises(ValueError): e.delete_stopped(key)
+        self.assertTrue((root/'dispatch/probe.py').exists())
+        self.assertIn(key,e.history())
+        e.delete_stopped(key)
+        self.assertFalse(root.exists())
+        self.assertEqual(safe.read_text(),'keep')
+
+    def test_discovery_skips_denied_entries(self):
+        home=self.project.parent
+        (self.project/'AGENTS.md').write_text('valid')
+        (home/'CLAUDE.md').write_text('denied')
+        (home/'GEMINI.md').write_text('denied')
+        for n in ('good','blocked'):
+            path=home/'.codex/skills'/n/'SKILL.md'
+            path.parent.mkdir(parents=True)
+            path.write_text('sample')
+        def deny(method,cond):
+            def wrapped(path,*a,**kw):
+                if cond(path): raise PermissionError('denied')
+                return method(path,*a,**kw)
+            return wrapped
+        with patch.object(Path,'home',return_value=home), \
+             patch.object(Path,'glob',deny(Path.glob,lambda p: '.gemini' in p.parts)), \
+             patch.object(Path,'is_file',deny(Path.is_file,lambda p:p.name=='CLAUDE.md')), \
+             patch.object(Path,'stat',deny(Path.stat,lambda p:p.name=='GEMINI.md')), \
+             patch.object(Path,'read_text',deny(Path.read_text,lambda p:p.parent.name=='blocked')):
+            found=e.room.discover(self.project)
+        self.assertEqual([x['name'] for x in found['skills']],['good'])
+        self.assertEqual([x['path'] for x in found['rules']],[str(self.project/'AGENTS.md')])
+
