@@ -315,6 +315,7 @@ function traceView(steps,live=false,panel=make('details','trace')){
   panel.open=$('details').value==='all'||(live&&$('details').value==='auto')
  }
  const list=panel.lastElementChild
+ while(list.children.length>steps.length)list.lastElementChild.remove()
  const count=k=>steps.filter(s=>s.kind===k).length
  panel.firstElementChild.textContent=(live?'执行中':'过程记录')+' · '+steps.length+' 步（查看 '+count('查看')+' 处 / 命令 '+count('命令')+' 次）'
  steps.forEach((s,i)=>{
@@ -534,13 +535,14 @@ function render(j,now,first){
  const working=running(j),calling=j.state==='calling',a=j.activity
  set('round',(working?'第 '+(j.n+1)+' 轮':'已执行 '+j.n+' 轮')+' · 交接 '+j.handoffs+'/'+j.room.cap)
  const elapsed=j.elapsed+(j.since?now-j.since:0)
- const action=j.live?.current_action||a.phase||'等待'
+ const action=a.phase==='调度者巡检中'?a.phase:j.live?.current_action||a.phase||'等待'
  const activity=(calling?names[j.role]+' '+action+' · '+duration(now-j.turn_since)+' / ':'')+'总 '+duration(elapsed)
  set('activity',activity);$('activity').title=activity+(a.pid?' · PID '+a.pid:'')
  $('pulse').classList.toggle('on',working)
  show('actions',working)
  show('queue',working)
  show('approval',j.state==='awaiting_user')
+ set('approve',j.auto_hold?'继续收尾':'✅ 批准，按此推进')
  set('reason',j.reason||'请检阅当前成果')
  $('reason').title=j.reason
  $('target').options[2].disabled=!j.approved
@@ -726,6 +728,7 @@ $('setup').onsubmit=async e=>{
 }
 buildModels('initial');quotas();folders();hint();health();refresh()
 setInterval(refresh,450);setInterval(health,20000)
+
 
 
 

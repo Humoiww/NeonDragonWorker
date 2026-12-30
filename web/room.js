@@ -29,6 +29,31 @@ function fields(el,cfg={},found={rules:[],skills:[]}){
  field(tools,'first','首轮方案需群主确认','checkbox',cfg.first??true)
  field(tools,'milestone','里程碑暂停验图','checkbox',cfg.milestone??true)
  field(tools,'network','允许联网 / 外部工具','checkbox',cfg.network)
+ const panel=make('section','supervision'),limits=make('div','thresholds')
+ panel.append(make('strong','','工程督导'))
+ const enabled=field(panel,'patrol','开启调度者活体巡检纠偏','checkbox',cfg.patrol??true)
+ const settings=[
+  ['patrol_mins','定时（分钟）',20,2,120],['patrol_idle','静默（分钟）',5,1,60],
+  ['patrol_steps','步数阈值',100,20,1000],['patrol_redirects','自动纠偏（次）',2,0,5],
+  ['patrol_rounds','续命上限（次）',3,1,10]]
+ const help=make('small')
+ for(const [key,label,val,min,max] of settings){
+  const n=field(limits,key,label,'number',cfg[key]??val)
+  n.min=min;n.max=max;n.title=min+' – '+max
+ }
+ function sync(){
+  for(const [key] of settings.slice(2)){
+   values[key].disabled=!enabled.checked
+   values[key].parentElement.classList.toggle('inactive',!enabled.checked)
+  }
+  help.textContent=enabled.checked?'任一阈值触发独立只读巡检，使用调度者额度。冷却 45 秒。':
+   '巡检已关闭。运行满 '+values.patrol_mins.value+' 分钟或静默满 '+(2*Number(values.patrol_idle.value))+' 分钟后保存进度并挂起。'
+ }
+ enabled.onchange=sync;limits.oninput=sync;sync()
+ panel.append(limits,help)
+ const protectedPaths=field(panel,'protected','受保护只读子路径 · 每行一项','textarea',(cfg.protected??found.protected??[]).join('\n'))
+ protectedPaths.rows=3;protectedPaths.placeholder='相对项目根目录，可留空'
+ panel.append(make('small','','执行前后比对快照，检测到变化会挂起，不自动回滚。'))
  const title=make('summary')
  box.append(title)
  for(const kind of ['rules','skills']){
@@ -43,15 +68,22 @@ function fields(el,cfg={},found={rules:[],skills:[]}){
   }
  }
  const missing=k=>(cfg[k]||[]).filter(p=>!found[k].some(x=>x.path===p))
+ for(const path of missing('skills')){
+  const label=make('label','resource'),b=make('input')
+  b.type='checkbox';b.name='skills';b.value=path;b.checked=true;label.append(b,path);box.append(label)
+ }
  field(box,'manual','附加规则文件 · 每行一个绝对路径','textarea',missing('rules').join('\n'))
  field(box,'refs','只读参考 / 工具目录 · 每行一个绝对路径','textarea',(cfg.refs||[]).join('\n'))
  function list(k){return [...box.querySelectorAll('input[name='+k+']:checked')].map(b=>b.value)}
  function paths(k){return values[k].value.split('\n').map(tidy).filter(Boolean)}
  box.oninput=()=>title.textContent='规则 '+(list('rules').length+paths('manual').length)+'  ·  技能 '+list('skills').length+'  ·  参考目录 '+paths('refs').length+'　查看与挂载'
  box.oninput()
- el.append(grid,tools,box)
+ el.append(grid,tools,box,panel)
+ function ordered(k,a){return [...new Set([...(cfg[k]||[]).filter(p=>a.includes(p)),...a])]}
  el.read=()=>({dispatcher:dispatcher.value,cap:Number(values.cap.value),first:values.first.checked,milestone:values.milestone.checked,network:values.network.checked,
-   rules:[...list('rules'),...paths('manual')],skills:list('skills'),refs:paths('refs')})
+   patrol:enabled.checked,protected:paths('protected'),
+   ...Object.fromEntries(settings.map(([key])=>[key,Number(values[key].value)])),
+   rules:ordered('rules',[...list('rules'),...paths('manual')]),skills:ordered('skills',list('skills')),refs:paths('refs')})
 }
 let scanned=''
 fields($('roomSetup'))
@@ -62,7 +94,7 @@ async function discover(folder){
  const found=await api('/discover-context',{folder})
  if(folder!==tidy($('folder').value))return
  const v=$('roomSetup').read()
- delete v.rules;delete v.skills
+ delete v.rules;delete v.skills;delete v.protected
  fields($('roomSetup'),v,found)
  scanned=folder
 }
@@ -79,8 +111,11 @@ $('roomEdit').onclick=async()=>{
 }
 $('closeRoom').onclick=()=>$('settingsRoom').close()
 $('saveRoom').onclick=()=>{
+ for(const n of $('roomFields').querySelectorAll('input'))if(!n.reportValidity())return
+ const room=$('roomFields').read()
+ const rebuild=['rules','skills','refs','network'].some(k=>JSON.stringify(room[k])!==JSON.stringify(job.room[k]))
  $('settingsRoom').close()
- act({action:'configure',id:job.id,room:$('roomFields').read()},()=>toast('房间已更新'))
+ act({action:'configure',id:job.id,room},()=>toast(rebuild?'挂载或网络已更新，下轮重建双端会话':'督导已保存，当前角色和会话已保留'))
 }
 $('approve').onclick=()=>act({action:'approve',id:job.id,settings:draft||undefined},()=>{draft=null;toast('已批复')})
 $('queue').onclick=()=>sendMessage(true)
@@ -124,3 +159,4 @@ $('insertImage').onclick=async()=>{
   $('pickImage').close();note.focus();controls()
  }catch{set('imageError','请选择当前项目或房间内的有效图片')}
 }
+

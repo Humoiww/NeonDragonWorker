@@ -1,5 +1,6 @@
 """Normalize public CLI events. Never forward opaque or private reasoning payloads."""
 import json
+import time
 import re
 from copy import deepcopy
 from threading import RLock
@@ -24,6 +25,7 @@ def exit_code(code,output):
 class Live:
     def __init__(self):
         self.lock=RLock()
+        self.started_at=self.last_event_at=time.monotonic()
         self.steps=[]
         self.rev=0
         self.cid=''
@@ -31,6 +33,48 @@ class Live:
         self.messages={}
         self.index={}
         self.attempt=0
+
+    def touch(self):
+        with self.lock: self.last_event_at=time.monotonic()
+
+    def reset_attempt(self,attempt):
+        with self.lock:
+            self.started_at=self.last_event_at=time.monotonic()
+            self.steps.clear()
+            self.index.clear()
+            self.messages.clear()
+            self.cid=''
+            self.action='连接中'
+            self.attempt=attempt
+            self.rev+=1
+
+    def telemetry(self,since_step=0):
+        with self.lock:
+            now=time.monotonic()
+            n=len(self.steps)
+            def compact(row,width):
+                out={k:str(row[k])[:24] for k in ('kind','title','state') if k in row}
+                if 'code' in row: out['code']=row['code']
+                for k in ('detail','output'):
+                    if row.get(k): out[k]=row[k][:width] if k=='detail' else row[k][-width:]
+                return out
+            active=next((compact(x,200) for x in reversed(self.steps)
+                         if x['kind'] in ('命令','工具','查看') and x.get('code') is None
+                         and x['state'].lower() not in ('done','finished','completed','success','succeeded','failed','cancelled','error')),None)
+            partial=next(reversed(self.messages.values()),'')
+            progress=next((x.get('detail','') for x in reversed(self.steps) if x['kind']=='进度' and x.get('detail')),'')
+            data=dict(elapsed_sec=int(now-self.started_at),idle_sec=int(now-self.last_event_at),
+                      step_count=n,new_steps=max(0,n-since_step),active=active,
+                      partial=scrub(partial[-350:]),progress=progress[-150:])
+            for width in (60,32,16,8):
+                data['recent']=[compact(x,width) for x in self.steps[-25:]]
+                if len(json.dumps(data,ensure_ascii=False,separators=(',',':')))<=3500: return data
+            # Preserve 25 rows even when keys and escaped text dominate the budget.
+            data['recent']=[[str(x.get(k,''))[:n] for k,n in
+                             zip(('kind','title','state','code','detail','output'),(5,14,10,5,10,10))]
+                            for x in self.steps[-25:]]
+            data['columns']='kind,title,state,code,detail,output'
+            return data
 
     def snapshot(self):
         with self.lock:
@@ -52,6 +96,7 @@ class Live:
 
     def feed(self,o):
         with self.lock:
+            self.last_event_at=time.monotonic()
             self.rev+=1
             event=o.get('event') or o.get('type') or ''
             data=o.get(event)
@@ -110,5 +155,6 @@ class Live:
             for k,text in self.messages.items():
                 if k in self.index: rows[self.index[k]]['detail']=text
             return rows
+
 
 

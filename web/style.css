@@ -420,3 +420,35 @@ summary{cursor:pointer;overflow-wrap:anywhere}
 
 
 
+
+.supervision{margin-top:10px;border-top:1px solid #d9dff1;padding-top:10px;display:grid;gap:7px;min-width:0}
+.supervision strong{color:#373184}
+#roomSetup .supervision label,#roomFields .supervision label{display:flex;align-items:center;gap:6px;font-size:12px;min-width:0}
+.supervision input[type=checkbox]{width:auto;margin:0;accent-color:#5545c4}
+.supervision small{color:#566484;line-height:1.5}
+.thresholds{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,140px),1fr));gap:7px}
+.thresholds label{justify-content:space-between}
+.thresholds input[type=number]{width:61px;min-width:0;padding:4px;font-size:13px}
+.thresholds .inactive{opacity:.52}
+.supervision textarea{flex:1;min-width:0;width:100%;font-size:13px;resize:vertical;padding:6px}
+#settingsRoom{max-height:92dvh;overflow:auto}
+#roomFields,#roomSetup{min-width:0;overflow-wrap:anywhere}
+#roomFields .grid>*{min-width:0}
+@media(min-width:1120px){
+ #roomSetup .supervision{margin-top:9px}
+ #setup:has(#roomSetup) .setupColumn:last-child{align-self:start;position:sticky;top:10px}
+}
+@media(max-width:540px){
+ .supervision label:has(textarea){flex-direction:column;align-items:stretch!important}
+ #roomFields .grid{grid-template-columns:minmax(0,1fr)}
+ #settingsRoom{padding:14px}
+ #roomSetup,#roomFields{padding:9px}
+}
+
+.thresholds{grid-template-columns:repeat(3,minmax(0,1fr))}
+@media(max-width:1150px){.thresholds{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media(max-width:540px){
+ .thresholds label{flex-direction:column;align-items:stretch!important;gap:2px!important}
+ .thresholds input[type=number]{width:100%}
+ #settingsRoom>.row:last-child{position:sticky;bottom:-14px;padding:9px 0;background:white;border-top:1px solid #e2e6f3}
+}

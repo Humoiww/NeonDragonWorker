@@ -1,3 +1,4 @@
+from adapters import patrol
 from adapters.stream import Live, scrub
 import json, os, re, shutil, signal, subprocess, threading, time, uuid
 from pathlib import Path
@@ -180,13 +181,101 @@ def arguments(role,exe,prompt,folder,access,conversation,final,settings=None):
     return args,b''
 
 
+def lines(pipe,live):
+    # readline() hides progress without a newline, especially on stderr.
+    buf=bytearray()
+    while True:
+        chunk=pipe.read1(65536)
+        if not chunk: break
+        live.touch()
+        buf.extend(chunk)
+        pieces=buf.split(b'\n')
+        buf=pieces.pop()
+        for part in pieces: yield bytes(part)+b'\n'
+    if buf: yield bytes(buf)
+
+
+def launch(args,cwd):
+    return subprocess.Popen(args,cwd=cwd,env=environment(),stdin=subprocess.PIPE,
+                            stdout=subprocess.PIPE,stderr=subprocess.PIPE,start_new_session=os.name!='nt',
+                            creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if os.name=='nt' else 0)
+
+
+def inspect_turn(config,telemetry,abort):
+    """Use a separate process and Live. No history, add-dir, retries or ID callback."""
+    role=config['dispatcher']
+    exe=binary(role)
+    if not exe: raise ValueError('找不到调度者 CLI')
+    directory=config['dispatch_dir']
+    final=directory/('patrol-'+uuid.uuid4().hex+'.txt')
+    settings=dict(config['models'],mounts=[],network=False)
+    args,data=arguments(role,exe,patrol.prompt(config['order'],telemetry),directory,
+                        'read-only','',final,settings)
+    if abort.is_set(): raise InterruptedError()
+    child=launch(args,directory)
+    try:
+        obj,answer,_,cut=consume(child,data,dict(live=Live(),stop=abort),role,final,None)
+        if cut or child.returncode or obj.get('error') or str(obj.get('status')).upper() in ('ERROR','FAILED'):
+            raise ValueError('巡检超时或调用失败')
+        return patrol.parse(answer)
+    finally:
+        if child.poll() is None: terminate(child)
+        final.unlink(missing_ok=True)
+
+
+def monitor_process(p,item):
+    live=item['live']
+    config=item.get('supervision')
+    watch=patrol.Monitor(live,config,config['executor']) if config else None
+    abort=threading.Event()
+    pending=None
+    def inspect(snapshot,box):
+        try: box['result']=inspect_turn(config,snapshot,abort)
+        except Exception as exc: box['error']=type(exc).__name__
+    try:
+        while p.poll() is None:
+            if item['stop'].is_set():
+                terminate(p)
+                break
+            if pending:
+                thread,box,snapshot=pending
+                if not thread.is_alive():
+                    pending=None
+                    item['phase']='执行中'
+                    if p.poll() is not None or item['stop'].is_set(): break
+                    if 'result' in box:
+                        cut=watch.resolve(snapshot,box['result'],item['notify'])
+                        if cut: return cut
+                    else:
+                        watch.cooldown=time.monotonic()+45
+                        item['notify']('巡检未取得有效裁决，执行者继续运行 · '+box.get('error','未知'))
+            elif watch:
+                why=watch.due()
+                if why=='timeout': return patrol.Suspend(patrol.TIMEOUT,timeout=True)
+                if why:
+                    snapshot=live.telemetry(watch.last_steps)
+                    box={}
+                    thread=threading.Thread(target=inspect,args=(snapshot,box),daemon=True)
+                    item['phase']='调度者巡检中'
+                    pending=thread,box,snapshot
+                    thread.start()
+            elif time.monotonic()-live.started_at>=90:
+                return patrol.Suspend('巡检请求超时',timeout=True)
+            try: p.wait(timeout=1)
+            except subprocess.TimeoutExpired: pass
+    finally:
+        abort.set()
+        if pending: item['phase']='执行中'
+    return None
+
+
 def consume(p,data,item,role,final,save_cid):
     live=item['live']
     result={}
     errors=[]
     plain=[]
     def stdout():
-        for line in p.stdout:
+        for line in lines(p.stdout,live):
             raw=line.decode('utf8',errors='replace')
             try: obj=json.loads(raw)
             except ValueError:
@@ -202,7 +291,7 @@ def consume(p,data,item,role,final,save_cid):
             except (ValueError,TypeError,KeyError,AttributeError):
                 errors.append('无法识别的事件')
     def stderr():
-        for line in p.stderr:
+        for line in lines(p.stderr,live):
             errors.append(clean(line.decode('utf8',errors='replace')))
             del errors[:-80]
     readers=[threading.Thread(target=fn,daemon=True) for fn in (stdout,stderr)]
@@ -212,12 +301,14 @@ def consume(p,data,item,role,final,save_cid):
             with p.stdin: p.stdin.write(data)
         except OSError: pass
     threading.Thread(target=write,daemon=True).start()
-    timeout=False
-    try: p.wait(timeout=CFG['timeout'])
-    except subprocess.TimeoutExpired:
-        timeout=True
+    try: cut=monitor_process(p,item)
+    except Exception:
         terminate(p)
-        p.wait(timeout=2)
+        raise
+    if cut and (p.poll() is not None or item['stop'].is_set()): cut=None
+    if cut:
+        terminate(p)
+        p.wait(timeout=3)
     for reader in readers: reader.join(.18 if item['stop'].is_set() else 1)
     for pipe,reader in zip((p.stdout,p.stderr),readers):
         if not reader.is_alive(): pipe.close()
@@ -233,7 +324,7 @@ def consume(p,data,item,role,final,save_cid):
         if answer and answer not in parts:
             live.messages[(live.attempt,'final')]=str(answer)
             live.rev+=1
-    return result,answer,'\n'.join(errors),timeout
+    return result,answer,'\n'.join(errors),cut
 
 
 def ask(role,prompt,cwd,*,folder,access,conversation,ticket,notify,settings=None,rebuild=None,save_cid=None):
@@ -247,29 +338,35 @@ def ask(role,prompt,cwd,*,folder,access,conversation,ticket,notify,settings=None
         with LOCK:
             if stop.is_set(): break
             item['drained'].clear()
-            item['live'].attempt=attempt
-            p=subprocess.Popen(args,cwd=cwd,env=environment(),stdin=subprocess.PIPE,
-                               stdout=subprocess.PIPE,stderr=subprocess.PIPE,start_new_session=os.name!='nt',
-                               creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if os.name=='nt' else 0)
+            live=item['live']
+            if attempt: live.reset_attempt(attempt)
+            else: live.started_at=live.last_event_at=time.monotonic()
+            p=launch(args,cwd)
             item.update(proc=p,phase='执行中')
         try:
-            obj,answer,err,timeout=consume(p,data,item,role,final,save_cid)
+            obj,answer,err,cut=consume(p,data,item,role,final,save_cid)
         finally:
             item['drained'].set()
             with LOCK: item.update(proc=None,phase='整理输出')
         if stop.is_set(): break
+        if cut: raise cut
         if not isinstance(answer,str): answer=json.dumps(answer,ensure_ascii=False)
-        failed=timeout or p.returncode or obj.get('error') or str(obj.get('status')).upper() in ('ERROR','FAILED')
+        failure=str(obj.get('error') or '')+' '+str(obj.get('status') or '')+' '+err
+        if (p.returncode or obj.get('error') or not answer.strip()) and re.search(r'\b(?:timeout|timed out|deadline exceeded)\b|超时',failure,re.I):
+            raise patrol.Suspend(patrol.TIMEOUT,timeout=True)
+        failed=p.returncode or obj.get('error') or str(obj.get('status')).upper() in ('ERROR','FAILED')
         if not failed and answer.strip():
             cid=obj.get('conversation_id') or item['live'].cid
             return answer,cid if isinstance(cid,str) and cid else conversation
-        reason='超时' if timeout else f'退出码 {p.returncode}'
+        reason=f'退出码 {p.returncode}'
         detail=clean(str(obj.get('error') or '')+'\n'+err) or '无有效回复'
         message=f'{role} {reason} · {detail}'
         if answer.strip(): notify('未完成调用的输出（不作结论）\n'+scrub(answer))
         notify(message)
-        if attempt==2: raise ValueError(message)
-        if conversation:
+        if (attempt==2 or time.monotonic()-live.started_at>=45 or len(live.steps)>2 or
+                answer.strip() or re.search('permission|no output produced|unauthorized|quota|rate limit|not logged|invalid argument|authentication|insufficient|额度不足',detail,re.I)):
+            raise ValueError(message)
+        if conversation and not re.search('network|connection|unavailable|服务不可用|网络',detail,re.I):
             conversation=''
             if rebuild: prompt=rebuild()
             item['live'].cid=''
@@ -278,5 +375,6 @@ def ask(role,prompt,cwd,*,folder,access,conversation,ticket,notify,settings=None
         item['phase']='退避重试 '+str(attempt+1)
         if stop.wait(2**(attempt+1)): break
     raise InterruptedError('用户已中断')
+
 
 

@@ -1,4 +1,4 @@
-# AGY 与 Codex 协作协议
+# AGY 与 Codex 协作协议 v2.0.2
 
 运行 `agy login --status`、`codex login status` 检查本机登录。Windows 回退路径为 %LOCALAPPDATA%\agy\bin\agy.exe 和 %LOCALAPPDATA%\Programs\OpenAI\Codex\bin\codex.exe。
 
@@ -6,9 +6,15 @@
 
 AGY 调度直接以真实项目为当前目录，使用 `--mode plan --sandbox --add-dir <房间 dispatch>`。只有 AGY 在读写模式担任执行者时才用 auto。升级后原先使用项目镜像的 AGY 会话首次运行会从共享记录重建。Codex 调度以 dispatch 为工作区，执行者在实际项目内按房间授权工作。
 
-SKILLS.md 合并选中的技能入口，并列出外部参考目录绝对路径。Worker 不复制项目、技能树或参考目录，也不把这些外部来源作为 --add-dir 可写根授予客户端。实际读取范围仍由原生沙箱决定。执行者收到独立的 dispatch 副本。
+SKILLS.md 合并选中的技能入口，并列出外部参考目录绝对路径。Worker 不复制项目、技能树或参考目录。只有 AGY plan 使用 --add-dir 挂载选中的技能根和参考目录。Codex 与 AGY auto 不接收这些额外目录。AGY 只读调度仅使用 read_file 核对文件、图片和既有测试证据，禁止运行命令或写计划。宿主将调度摘要追加到 dispatch/BOARD.md。实际读取范围仍由原生沙箱决定。执行者收到独立的 dispatch 副本。
 
 调度回合前后比较项目的相对路径、大小、纳秒修改时间。排除 .git、node_modules、__pycache__、链接及运行库。变化会触发告警和挂起，不自动回滚。外部编辑也会触发，保持大小与时间的修改可能漏检。隔离依赖本机 CLI 沙箱，不能替代独立系统账户。联网开关向双方发送工具策略，并配置 Codex 工作区网络和搜索。AGY --sandbox 与第三方 MCP 的具体限制由客户端决定，开关不提供系统级断网。
+
+## 独立巡检
+
+巡检调用不带会话 ID、外部挂载或历史上下文，使用 AGY plan 加 sandbox 或 Codex read-only。提示词禁止工具调用，只传当前任务重点与公开遥测。90 秒上限，失败不重试。巡检输出的 ndw-patrol JSON 包含 verdict、summary 和纠偏用 instruction。CONTINUE 不替换执行进程。REDIRECT 保存原生会话与半截发言，调度者指令作为新消息进入下一次执行者输入。ASK_USER 保留现场并挂起。用户截停或执行者已结束时丢弃迟到裁决。
+
+标准输出与错误输出每次有字节到达即刷新活跃时间。只有真正的早期启动故障才清理轨迹后重试。超时无论持续多久都不自动清空会话。CLI 旧 timeout 设置不再覆盖房间级监控。
 
 ## 原生会话
 
@@ -48,6 +54,7 @@ SQLite 在原 events 表新增 trace 和 interrupted，旧记录的过程为空�
 3. 执行输出中指定的 `.\Bridge.bat <ticket>` 提交一次。默认等待 90 秒，可以用 `.\Bridge.bat <ticket> --wait 15` 修改本次等待时间。
 4. 如果返回 calling 或 ready，表示等待超时而非提交失败。只能执行不带票据的 `.\Bridge.bat --wait 15` 再次领取。不要重发之前的票据。追加要求、暂停或停止会使原票据失效。
 5. 任务 ID 发生变化或者显示 paused、idle、awaiting_user、failed 时停止。网页暂停或停止只会废弃桌面票据与终止调度器自己启动的 CLI，无法杀掉外部桌面会话。
+
 
 
 

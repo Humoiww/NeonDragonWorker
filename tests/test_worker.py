@@ -634,8 +634,8 @@ time.sleep(30)""")
             mounts=list(map(Path,call.kwargs['settings']['mounts']))
             self.assertIn('do not overwrite',(mounts[0]/'RULES.md').read_text())
             self.assertIn('run check',(mounts[0]/'SKILLS.md').read_text())
-            self.assertEqual(len(mounts),1)
-            self.assertNotIn(Path(paths[0]).parent,mounts)
+            self.assertEqual(len(mounts),3 if call.args[0]=='agy' else 1)
+            self.assertEqual(Path(paths[0]).parent in mounts,call.args[0]=='agy')
             self.assertIn(str(home/'.agent'),(mounts[0]/'SKILLS.md').read_text('utf8'))
         self.assertNotEqual(mounts[0],e.directory(e.read())/'dispatch')
 
@@ -706,7 +706,7 @@ pathlib.Path(sys.argv[1]).write_text('[ASK_USER]')""")
         flags,_=c.arguments('agy','agy','test',base,args.kwargs['access'],'','out',args.kwargs['settings'])
         self.assertIn('--sandbox',flags)
         self.assertEqual(flags[flags.index('--mode')+1],'plan')
-        self.assertEqual(args.kwargs['settings']['mounts'],[str(base/'dispatch')])
+        self.assertEqual(args.kwargs['settings']['mounts'],[str(base/'dispatch'),str(ref)])
         self.assertFalse((base/'inputs/project').exists())
         self.turn('report')
         self.assertFalse(list(base.rglob('*.blend')))
@@ -788,4 +788,255 @@ pathlib.Path(sys.argv[1]).write_text('[ASK_USER]')""")
             found=e.room.discover(self.project)
         self.assertEqual([x['name'] for x in found['skills']],['good'])
         self.assertEqual([x['path'] for x in found['rules']],[str(self.project/'AGENTS.md')])
+
+
+    def test_patrol_heartbeat_and_limits(self):
+        live=c.Live()
+        live.last_event_at=0
+        self.assertEqual(list(c.lines(io.BytesIO(b'progress'),live)),[b'progress'])
+        self.assertGreater(live.last_event_at,0)
+        for i in range(102):
+            live.feed(dict(type='item.started',item=dict(type='command_execution',command='render'*80,id=i)))
+        data=live.telemetry(100)
+        self.assertEqual((data['step_count'],data['new_steps'],len(data['recent'])),(102,2,25))
+        self.assertIn('render',data['active']['detail'])
+        self.assertLessEqual(len(json.dumps(data,ensure_ascii=False,separators=(',',':'))),3500)
+        live.reset_attempt(1)
+        self.assertFalse(live.steps or live.index or live.messages)
+        cfg={}
+        e.room.defaults(cfg)
+        w=c.patrol.Monitor(live,cfg,True)
+        w.last-=1201
+        self.assertEqual(w.due(),'timer')
+        w.last=live.started_at
+        live.last_event_at-=301
+        w.silence_floor-=301
+        self.assertEqual(w.due(),'idle')
+        w.resolve(live.telemetry(),('CONTINUE','ok',''),lambda x:None)
+        w.cooldown=0
+        self.assertIsNone(w.due())
+        for i in range(100): live.feed(dict(type='turn.started'))
+        self.assertEqual(w.due(),'steps')
+        w.resolve(live.telemetry(),('CONTINUE','ok',''),lambda x:None)
+        self.assertIsNone(w.due())
+        self.assertEqual(w.last_steps,100)
+        live.last_event_at-=700
+        self.assertNotEqual(w.due(),'timeout')
+        live.last_event_at-=201
+        self.assertEqual(w.due(),'timeout')
+        live.touch()
+        live.started_at-=601
+        self.assertEqual(c.patrol.Monitor(live,cfg,False).due(),'timeout')
+        live.started_at-=601
+        self.assertEqual(c.patrol.Monitor(live,dict(cfg,patrol=False),True).due(),'timeout')
+
+    def test_patrol_fuses(self):
+        cfg=dict(patrol_rounds=1,turn_redirects=2,patrol_redirects=2)
+        live=c.Live()
+        m=c.patrol.Monitor(live,cfg,True)
+        def decide(v):
+            return m.resolve(live.telemetry(),(v,'review','focus'),lambda x:None)
+        self.assertIsNone(decide('CONTINUE'))
+        self.assertIn('续命',str(decide('CONTINUE')))
+        self.assertFalse(decide('ASK_USER').instruction)
+        self.assertIn('上限',str(decide('REDIRECT')))
+        self.assertEqual(c.patrol.parse('ok\n'+chr(96)*3+'ndw-patrol\n{"verdict":"REDIRECT","summary":"go","instruction":"x"}\n'+chr(96)*3),('REDIRECT','go','x'))
+        with self.assertRaises(ValueError): c.patrol.parse('{"verdict":"REDIRECT","summary":"go"}')
+
+    def simulate_work(self,verdict,seconds=15,**options):
+        key=self.cli(first=False,**options)
+        self.turn(ORDER)
+        self.fake("""import time,json
+print(json.dumps(dict(type='thread.started',thread_id='preserved')),flush=True)
+for i in range(3):print(json.dumps(dict(type='item.completed',item=dict(type='command_execution',command='render',id=i))),flush=True)
+print(json.dumps(dict(type='item.completed',item=dict(type='agent_message',text='part way',id='m'))),flush=True)
+time.sleep(%s)
+print(json.dumps(dict(type='item.completed',item=dict(type='agent_message',text='finished',id='m'))),flush=True)"""%seconds)
+        def trigger(w):
+            if len(w.live.steps)>2 and not w.cooldown: return 'timeout' if verdict=='timeout' else 'steps'
+        with patch.object(c.patrol.Monitor,'due',trigger),patch.object(c,'inspect_turn',return_value=(verdict,'diagnosis','deliver now')) as inspect,patch.object(c,'launch',wraps=c.launch) as launch:
+            e.step()
+            self.assertEqual(launch.call_count,1)
+            self.assertEqual(inspect.call_count,0 if verdict=='timeout' else 1)
+        j=e.read()
+        self.assertEqual(j['thread_id'],'preserved')
+        return j
+
+    def test_patrol_redirect_process(self):
+        j=self.simulate_work('REDIRECT')
+        self.assertEqual((j['role'],j['state'],j['turn_redirects']),('codex','ready',1))
+        report=next(x for x in j['log'] if x.get('interrupted'))
+        self.assertIn('调度者巡检截停',report['msg'])
+        self.assertIn('part way',report['msg'])
+        self.assertIn('render',str(report['trace']))
+        self.assertEqual(j['log'][-1]['who'],'agy')
+        args=self.turn('done')
+        self.assertEqual(args.kwargs['conversation'],'preserved')
+        self.assertIn('deliver now',args.args[1])
+        self.assertEqual(e.read()['turn_redirects'],0)
+
+    def test_patrol_ask_process(self):
+        j=self.simulate_work('ASK_USER')
+        self.assertEqual(j['state'],'awaiting_user')
+        self.assertIn('diagnosis',j['reason'])
+
+    def test_patrol_continue_process(self):
+        j=self.simulate_work('CONTINUE',3)
+        self.assertEqual(j['n'],1)
+        self.assertTrue(any('继续运行' in x['msg'] for x in j['log']))
+        self.assertEqual(j['log'][-1]['msg'],'finished')
+
+    def test_timeout_checkpoint(self):
+        j=self.simulate_work('timeout')
+        self.assertEqual(j['state'],'awaiting_user')
+        self.assertIn('part way',j['log'][-2]['msg'])
+        e.control(j['id'],'approve')
+        self.assertEqual(e.read()['role'],'codex')
+        self.assertEqual(self.turn('done').kwargs['conversation'],'preserved')
+
+    def test_early_attempt_cleanup(self):
+        self.cli()
+        e.change(lambda j:dict(j,conversation='invalid'))
+        self.fake("""import sys,json
+print(json.dumps(dict(event='init',conversation_id='stale' if sys.argv[-1] else 'fresh')))
+if sys.argv[-1]:sys.exit(2)
+print(json.dumps(dict(event='result',response='[ASK_USER]')))""")
+        e.step()
+        j=e.read()
+        self.assertEqual(j['conversation'],'fresh')
+        self.assertEqual(len(j['log'][-1]['trace']),1)
+
+    def test_protected_snapshot(self):
+        protected=self.project/'Models'
+        protected.mkdir()
+        f=protected/'asset'
+        f.write_text('old')
+        self.cli(first=False,protected=['Models'])
+        self.turn(ORDER)
+        def modify(*a,**kw):
+            (self.project/'Work').mkdir(exist_ok=True)
+            return 'report','id'
+        with patch.object(c,'ask',side_effect=modify): e.step()
+        self.assertEqual(e.read()['state'],'ready')
+        self.turn(ORDER)
+        def changed(*a,**kw):
+            f.write_text('changed')
+            return 'report','id'
+        with patch.object(c,'ask',side_effect=changed): e.step()
+        self.assertEqual(e.read()['state'],'awaiting_user')
+        self.assertIn('Models/asset',e.read()['reason'])
+        for path in ['..','sub/../a','C:/tmp','/abs','.']:
+            with self.assertRaises(ValueError): e.room.options(self.project,dict(protected=[path]))
+
+    def test_configure_preserves_sessions(self):
+        k=self.cli(first=False)
+        self.turn(ORDER)
+        e.control(k,'pause')
+        e.change(lambda j:dict(j,thread_id='executor-session'))
+        old=e.read()
+        e.control(k,'configure',options=dict(cap=17,patrol_steps=60,protected=['Views'],patrol=False))
+        new=e.read()
+        for key in ('conversation','thread_id','seen','role'):
+            self.assertEqual(new[key],old[key])
+        self.assertFalse(new['room']['patrol'])
+        e.control(k,'configure',options=dict(refs=[str(self.project)]))
+        new=e.read()
+        self.assertFalse(new['conversation'] or new['thread_id'] or new['seen'])
+        for name,(_,lo,hi) in e.room.LIMITS.items():
+            for v in [lo-1,hi+1,True,1.5]:
+                with self.assertRaises(ValueError): e.room.options(self.project,{name:v})
+
+    def test_discovery_and_board(self):
+        (self.project/'Models').mkdir()
+        (self.project/'doc').mkdir()
+        for file in ('doc/README.md','CLAUDE.md','GEMINI.md'):
+            (self.project/file).write_text('test')
+        found=e.room.discover(self.project)
+        self.assertEqual(found['protected'],['Models'])
+        for x in found['rules']:
+            self.assertEqual(x['checked'],Path(x['path']).name!='README.md')
+        self.cli()
+        call=self.turn('[ASK_USER] inspect first')
+        head=call.args[1]
+        self.assertIn('仅使用 read_file',head)
+        self.assertNotIn('运行只读审计脚本',head)
+        self.assertNotIn('维护计划',head)
+        self.assertIn('宿主级原件保护',head)
+        self.assertIn('inspect first',(e.directory(e.read())/'dispatch/BOARD.md').read_text('utf8'))
+
+    def test_patrol_failure_and_stale_verdict(self):
+        class Process:
+            done=False
+            def poll(self): return 0 if self.done else None
+            def wait(self,timeout):
+                time.sleep(.02)
+                if self.done: return 0
+                raise subprocess.TimeoutExpired('test',timeout)
+        for case in ('stop','natural','error'):
+            proc=Process()
+            notes=[]
+            def log(msg):
+                notes.append(msg)
+                proc.done=True
+            item=dict(stop=threading.Event(),live=c.Live(),supervision={'executor':True},notify=log)
+            def inspect(cfg,data,abort):
+                self.assertEqual(item['phase'],'调度者巡检中')
+                if case=='stop':
+                    item['stop'].set()
+                    proc.done=True
+                elif case=='natural': proc.done=True
+                else: raise TimeoutError()
+                return ('REDIRECT','late','discard')
+            with patch.object(c,'inspect_turn',side_effect=inspect),patch.object(c.patrol.Monitor,'due',return_value='idle'):
+                self.assertIsNone(c.monitor_process(proc,item))
+            self.assertEqual(len(notes),int(case=='error'))
+            self.assertEqual(item['phase'],'执行中')
+
+    def test_isolated_patrol_cli(self):
+        for role in ('codex','agy'):
+            cfg=dict(dispatcher=role,dispatch_dir=self.project,models={},order=ORDER)
+            seen=[]
+            def fake(*args):
+                seen.append(args)
+                return [sys.executable,'-c',"""import json
+print(json.dumps(dict(type='item.completed',item=dict(type='agent_message',id='msg',text=json.dumps(dict(verdict='CONTINUE',summary='fine'))))))"""],b''
+            with patch.object(c,'binary',return_value=sys.executable),patch.object(c,'arguments',side_effect=fake):
+                self.assertEqual(c.inspect_turn(cfg,{},threading.Event())[0],'CONTINUE')
+            self.assertEqual(len(seen),1)
+            self.assertEqual(seen[0][4:6],('read-only',''))
+            self.assertIn('保护红线',seen[0][2])
+            self.assertFalse(seen[0][7]['mounts'])
+
+    def test_protected_file_creation_removal_and_legacy_defaults(self):
+        folder=self.project/'Views'
+        snap=lambda:e.room.snapshot(self.project,e.DATA,['Views','file'])
+        before=snap()
+        folder.mkdir()
+        f=folder/'view'
+        f.write_text('test')
+        after=snap()
+        self.assertNotEqual(before,after)
+        f.unlink()
+        self.assertNotEqual(after,snap())
+        k=self.cli()
+        def legacy(j):
+            for field in [*e.room.LIMITS,'patrol','protected']: j['room'].pop(field)
+            return j
+        e.change(legacy)
+        job=e.read(k)
+        self.assertTrue(job['room']['patrol'])
+        self.assertEqual([job['room'][f] for f in e.room.LIMITS],[20,100,5,2,3])
+
+    def test_early_timeout_no_replay(self):
+        self.cli()
+        self.fake("""import sys
+print('{"event":"init","conversation_id":"stay"}',flush=True)
+print('operation timed out',file=sys.stderr)
+sys.exit(2)""")
+        with patch.object(c,'launch',wraps=c.launch) as launch: e.step()
+        j=e.read()
+        self.assertEqual((j['state'],j['conversation'],launch.call_count),('awaiting_user','stay',1))
+        self.assertFalse(j['approved'])
+        e.control(j['id'],'approve')
+        self.assertFalse(e.read()['approved'])
 

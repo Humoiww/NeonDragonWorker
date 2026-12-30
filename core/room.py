@@ -45,7 +45,7 @@ def discover(folder):
                 path=str(f.resolve())
                 size=f.stat().st_size
                 with f.open('rb') as stream: stream.read(1)
-                rules[path]=dict(path=path,size=size,checked=glob or name=='AGENTS.md')
+                rules[path]=dict(path=path,size=size,checked=name!='doc/README.md')
             except OSError:
                 continue
         for sub in (['skills'] if glob else ['.agents/skills','.agent/skills']):
@@ -69,7 +69,34 @@ def discover(folder):
         scan(base)
         if base==home: break
     for base in (home/'.codex',home/'.gemini/config'): scan(base,True)
-    return dict(rules=list(rules.values()),skills=list(skills.values()))
+    suggestions=[]
+    for name in ('Models','References','Views'):
+        try:
+            if (root/name).is_dir() and not linked(root/name): suggestions.append(name)
+        except OSError: continue
+    return dict(rules=list(rules.values()),skills=list(skills.values()),protected=suggestions)
+
+
+LIMITS={'patrol_mins':(20,2,120),'patrol_steps':(100,20,1000),'patrol_idle':(5,1,60),
+        'patrol_redirects':(2,0,5),'patrol_rounds':(3,1,10)}
+
+
+def defaults(cfg):
+    cfg.setdefault('patrol',True)
+    cfg.setdefault('protected',[])
+    for name,(value,_,_) in LIMITS.items(): cfg.setdefault(name,value)
+
+
+def protected_path(folder,name):
+    root=Path(folder).resolve()
+    path=root
+    for part in name.replace('\\','/').split('/'):
+        if not part or part in ('.','..') or any(c in part for c in ':*?"<>|\0') or part.endswith((' ','.')):
+            raise ValueError('保护路径须为项目内相对路径')
+        path=path/part
+        if path.is_symlink() or (path.exists() and linked(path)): raise ValueError('保护路径不能包含链接')
+    if path.resolve()!=path or not path.is_relative_to(root): raise ValueError('保护路径越界')
+    return path
 
 
 def options(folder,values=None):
@@ -79,6 +106,20 @@ def options(folder,values=None):
     if d not in ('agy','codex') or cap<1: raise ValueError('角色或交接上限无效')
     out=dict(dispatcher=d,cap=cap,first=v.get('first',True) is True,
              milestone=v.get('milestone',True) is True,network=v.get('network') is True)
+    defaults(out)
+    if not isinstance(v.get('patrol',True),bool): raise ValueError('巡检开关无效')
+    out['patrol']=v.get('patrol',True)
+    for name,(default,low,high) in LIMITS.items():
+        value=v.get(name,default)
+        if type(value) is not int or not low<=value<=high: raise ValueError(f'{name} 须为 {low}–{high} 的整数')
+        out[name]=value
+    paths=v.get('protected',[])
+    if not isinstance(paths,list): raise ValueError('保护路径格式错误')
+    for name in paths:
+        if not isinstance(name,str): raise ValueError('保护路径格式错误')
+        name=name.strip().replace('\\','/').rstrip('/')
+        protected_path(folder,name)
+        if name not in out['protected']: out['protected'].append(name)
     for kind in ('rules','skills','refs'):
         paths=v.get(kind,[])
         if kind=='rules' and kind not in v:
@@ -109,8 +150,23 @@ def files(root,data):
             if not linked(p) and p.is_file(): yield p
 
 
-def snapshot(root,data):
+def snapshot(root,data,protected=()):
     out={}
+    if protected:
+        def fail(err): raise err
+        for name in protected:
+            path=protected_path(root,name)
+            if not path.exists(): continue
+            s=path.stat()
+            out[name]=(s.st_size,s.st_mtime_ns)
+            if path.is_file(): continue
+            for base,dirs,names in os.walk(path,onerror=fail):
+                for entry in dirs+names:
+                    p=Path(base)/entry
+                    if linked(p): raise ValueError('保护目录含链接 '+str(p))
+                    s=p.stat()
+                    out[p.relative_to(root).as_posix()]=(s.st_size,s.st_mtime_ns)
+        return out
     for p in files(root,data):
         s=p.stat()
         out[str(p.relative_to(root))]=(s.st_size,s.st_mtime_ns)
@@ -180,7 +236,11 @@ def prepare(j,base,data,stop,write):
     codex_dispatch=reviewing and j['role']=='codex'
     cwd=dispatch if codex_dispatch else target
     access='workspace-write' if codex_dispatch or writable else 'read-only'
-    return str(cwd),access,[str(dispatch)]
+    mounts=[str(dispatch)]
+    if j['role']=='agy' and access=='read-only':
+        mounts.extend(str(Path(f).parent) for f in cfg['skills'])
+        mounts.extend(cfg['refs'])
+    return str(cwd),access,list(dict.fromkeys(mounts))
 
 
 def clean_room(folder):
@@ -230,6 +290,7 @@ def media(j,base,value):
         if p.is_relative_to(root) and p.suffix.lower() in IMAGES and p.is_file():
             return p,'image/'+IMAGES[p.suffix.lower()]
     raise ValueError('图片不在房间目录中或格式不支持')
+
 
 
 
