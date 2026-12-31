@@ -85,14 +85,20 @@ class Handler(BaseHTTPRequestHandler):
         if self.path.startswith('/history/'): return self.send(public_job(e.read(self.path[9:])))
         self.send({},404)
     def do_POST(self):
-        if not self.allowed() or self.headers.get('X-Worker')!=TOKEN or self.path not in ('/pick-image','/discover-context','/action','/pick-folder','/validate-folder'):
+        if not self.allowed() or self.headers.get('X-Worker')!=TOKEN or self.path not in ('/action-images','/pick-image','/discover-context','/action','/pick-folder','/validate-folder'):
             return self.send({},403)
         try:
             if self.path=='/pick-image': return self.send(dict(path=pick_folder(True)))
             if self.path=='/pick-folder': return self.send(dict(folder=pick_folder()))
             size=int(self.headers['Content-Length'])
-            if not 0<size<=64000: raise ValueError('请求长度错误')
+            upload=self.path=='/action-images'
+            if not 0<size<=(22*1024*1024 if upload else 64000): raise ValueError('请求长度错误')
             data=json.loads(self.rfile.read(size))
+            images=()
+            if upload:
+                images=e.artifacts.pasted_images(data.pop('images'))
+                if not images or data['action'] not in ('start','resume','steer','note') or len(json.dumps(data,ensure_ascii=False).encode())>64000:
+                    raise ValueError('图片消息无效或文字过长')
             if self.path=='/discover-context': return self.send(e.room.discover(e.clean_folder(data['folder'])))
             if self.path=='/validate-folder':
                 path=Path(e.clean_folder(data['folder']))
@@ -102,22 +108,40 @@ class Handler(BaseHTTPRequestHandler):
                 e.delete_stopped(data['id'])
                 return self.send({'ok':True})
             if data['action']=='start':
-                job=e.start(data['mode'],data['goal'],data['folder'],int(data.get('limit',0)),data.get('access','read-only'),data.get('settings'),data.get('room'))
+                job=e.start(data['mode'],data['goal'],data['folder'],int(data.get('limit',0)),data.get('access','read-only'),data.get('settings'),data.get('room'),images=images)
                 return self.send({'ok':True,'id':job['id']})
-            else: e.control(data['id'],data['action'],data.get('text',''),data.get('ticket',''),int(data['limit']) if 'limit' in data else None,data.get('settings'),data.get('target','auto'),data.get('room'))
+            else: e.control(data['id'],data['action'],data.get('text',''),data.get('ticket',''),int(data['limit']) if 'limit' in data else None,data.get('settings'),data.get('target','auto'),data.get('room'),images=images)
             self.send({'ok':True})
         except (KeyError,ValueError,TypeError,OSError,AttributeError) as ex:
             self.send({'error':str(ex)},400)
 
-def loop():
-    while True:
-        time.sleep(.45)
-        try:
-            job=e.read(limit=-1)
-            if job and job['state']=='ready': e.step()
-        except Exception as exc:
-            print('调度异常',clients.clean(str(exc)),flush=True)
-            time.sleep(2)
+def execution_state(required):
+    # Windows execution requests belong to the calling thread.
+    if sys.platform!='win32': return True
+    import ctypes
+    flags=0x80000001 if required else 0x80000000
+    return bool(ctypes.windll.kernel32.SetThreadExecutionState(flags))
+
+
+def loop(stop=None):
+    stop=stop or threading.Event()
+    awake=False
+    try:
+        while not stop.wait(.45):
+            try:
+                job=e.read(limit=-1)
+                required=bool(job and job['state'] in e.RUNNING)
+                if required!=awake:
+                    if execution_state(required): awake=required
+                    else: print('Windows 防休眠请求失败，将重试',flush=True)
+                if job and job['state']=='ready' and job.get('retry_at',0)<=time.time():
+                    e.step(stop)
+            except Exception as exc:
+                print('调度异常',clients.clean(str(exc)),flush=True)
+                stop.wait(2)
+    finally:
+        execution_state(False)
+
 
 def serve(port,open_browser):
     server=ThreadingHTTPServer(('127.0.0.1',port),Handler)
@@ -133,16 +157,20 @@ def serve(port,open_browser):
         fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
     e.change(e.recover)
 
-    threading.Thread(target=loop,daemon=True).start()
+    stop=threading.Event()
+    scheduler=threading.Thread(target=loop,args=(stop,),daemon=True)
+    scheduler.start()
     url='http://127.0.0.1:'+str(server.server_port)
     print(url,flush=True)
     if open_browser: webbrowser.open(url)
     try: server.serve_forever()
     except KeyboardInterrupt: pass
     finally:
+        stop.set()
         with e.MUTEX:
             job=e.read(limit=-1)
             if job and job['state'] in e.RUNNING: e.control(job['id'],'interrupt')
+        scheduler.join(timeout=5)
         server.server_close()
 
 def bridge(ticket,wait):

@@ -3,7 +3,7 @@ from zipfile import ZipFile,ZIP_DEFLATED
 import hashlib
 root=Path(__file__).resolve().parents[1]
 files="""README.md .gitignore Start.bat Bridge.bat Run.bat Pack.bat Test.bat worker.py
-adapters/clients.py adapters/patrol.py adapters/catalog.py adapters/stream.py core/engine.py core/room.py docs/GROUP_CHAT_DESIGN.md config/default.json web/index.html web/style.css
+adapters/clients.py adapters/patrol.py adapters/catalog.py adapters/stream.py core/engine.py core/room.py core/artifacts.py docs/GROUP_CHAT_DESIGN.md config/default.json web/index.html web/style.css
 web/app.js web/room.js scripts/package.py tests/test_worker.py docs/AGY.md examples/brief.md""".split()
 dest=root/'dist/NeonDragonWorker.zip'
 dest.parent.mkdir(exist_ok=True)

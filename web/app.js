@@ -106,6 +106,10 @@ async function loadCatalog(force=false){
   catalog=data
   if(changed||force||!$('initialModels').children.length){
    buildModels('initial',dirty?readModels('initial'):null)
+   if($('modelDialog').open&&job?.id===editing){
+    const saved=readModels('edit')
+    buildModels('edit',saved)
+   }
    updateLabels()
   }
  }catch{catalog.usage={};catalog.checked=Date.now()/1000}
@@ -131,6 +135,9 @@ function modelLabel(role,mid,effort){
  const level=effort||(ag&&mid&&model?Object.keys(model.variants).find(k=>model.variants[k]===mid):'')
  return name+(level?' ('+(ag?(levels[level]?.split(' ')[0]||level):level)+')':'')
 }
+function fastLabel(model){
+ return 'Fast'+(model?.fast?.multiplier?' · '+model.fast.multiplier+'×':'')
+}
 function buildModels(prefix,values=null){
  const holder=$(prefix+'Models'),cfg=values||catalog.defaults
  holder.replaceChildren()
@@ -142,6 +149,25 @@ function buildModels(prefix,values=null){
   for(const [name,control] of [['模型',base],['思考强度',effort]]){
    const label=make('label','',names[role]+' '+name)
    label.htmlFor=control.id;label.append(control);group.append(label)
+  }
+  const speed=make('select'),help=make('small','speedInfo')
+  if(!ag){
+   speed.id=id+'Speed'
+   const label=make('label','speedLabel','Codex 推理速度')
+   label.htmlFor=speed.id;label.append(speed);group.append(label,help)
+  }
+  function syncSpeed(model,initial){
+   speed.replaceChildren(new Option('标准速度','default'))
+   const chosenFast=initial&&cfg.codex_service_tier==='priority'
+   if(model?.fast||chosenFast)speed.add(new Option(model?.fast?fastLabel(model):'Fast · 已保存，待核实','priority',false,chosenFast))
+   speed.disabled=!model?.fast&&!chosenFast
+   const explain=()=>{
+    help.textContent=!model?.fast?(chosenFast?'暂未确认此模型的加速支持，可切回标准速度。':!base.value?'选择具体模型后查看加速档位。':!model?'模型目录暂不可用，请刷新。':'该模型未提供加速档位。'):
+     fastLabel(model)+(model.fast.increased?' · 会增加额度消耗':' · 用量以实际计费为准')
+    help.classList.toggle('fastOn',speed.value==='priority')
+   }
+   speed.onchange=()=>{explain();if(prefix==='initial')dirty=true}
+   explain()
   }
   base.add(new Option('CLI 默认设置',''))
   const chosen=cfg[role+'_model']||(!values&&!ag?items.find(m=>m.default)?.id:'')||''
@@ -155,6 +181,7 @@ function buildModels(prefix,values=null){
   function sync(initial){
    effort.replaceChildren()
    const m=items.find(x=>(ag?x.name:x.id)===base.value)
+   if(!ag)syncSpeed(m,initial)
    const preferred=initial?cfg[role+'_effort']:''
    let list=ag?(m?Object.keys(m.variants):agyDefaults):(m?.levels||Object.keys(levels))
    const auto=ag&&m&&list.length===1&&list[0]===''
@@ -176,8 +203,12 @@ function buildModels(prefix,values=null){
    base.resolve=()=>ag&&m?m.variants[effort.value]:base.value
   }
   sync(true)
-  base.onchange=()=>{sync(false);if(prefix==='initial')dirty=true}
-  effort.onchange=()=>{if(prefix==='initial')dirty=true}
+  if(prefix==='edit'){
+   base.original=cfg[role+'_model']||''
+   effort.original=cfg[role+'_effort']||''
+  }
+  base.onchange=()=>{delete base.original;delete effort.original;sync(false);if(prefix==='initial')dirty=true}
+  effort.onchange=()=>{delete effort.original;if(ag)delete base.original;if(prefix==='initial')dirty=true}
   group.hidden=ag&&(prefix==='initial'?$('mode').value:job.mode)==='desktop'
   holder.append(group)
  }
@@ -185,16 +216,20 @@ function buildModels(prefix,values=null){
 function readModels(prefix){
  const out={}
  for(const role of ['agy','codex']){
-  out[role+'_model']=$(prefix+role+'Model').resolve()
-  out[role+'_effort']=$(prefix+role+'Effort').value
+  const model=$(prefix+role+'Model'),effort=$(prefix+role+'Effort')
+  out[role+'_model']=model.original??model.resolve()
+  out[role+'_effort']=effort.original??effort.value
+  if(role==='codex')out.codex_service_tier=$(prefix+'codexSpeed').value
  }
  return out
 }
 function modelBar(j){
  show('modelBar',j.mode!=='demo')
- const runningTurn=j.state==='calling'&&j.turn_settings
+ const runningTurn=j.phase==='calling'&&j.turn_settings
  const actual=runningTurn||j.settings
- const labels=cfg=>['agy','codex'].map(role=>names[role]+' · '+(role==='agy'&&j.mode==='desktop'?'桌面会话':modelLabel(role,cfg[role+'_model'],cfg[role+'_effort'])))
+ const labels=cfg=>['agy','codex'].map(role=>names[role]+' · '+(role==='agy'&&j.mode==='desktop'?'桌面会话':modelLabel(role,cfg[role+'_model'],cfg[role+'_effort']))+
+  (role==='codex'&&cfg.codex_service_tier==='priority'?' · '+fastLabel(catalog.models.codex.find(m=>m.id===cfg.codex_model)):''))
+
  const parts=labels(actual)
  const bar=$('usedModels')
  if(bar.dataset.text!==parts.join()){
@@ -215,7 +250,7 @@ function updateLabels(){
 $('changeModels').onclick=()=>{
  editing=job.id
  buildModels('edit',draft||job.settings)
- set('modelHelp',running(job)?'正在生成的回复保留原配置，修改从下一次发言生效。':'保存后，点击继续运行时应用新配置。')
+ set('modelHelp',running(job)?'本次调用不受影响，修改从下次调用生效。只切换速度保留会话。':'只切换速度保留会话。更换 Codex 模型后需重新选择加速。')
  $('modelDialog').showModal()
 }
 $('cancelModels').onclick=()=>$('modelDialog').close()
@@ -223,7 +258,13 @@ $('applyModels').onclick=()=>{
  $('modelDialog').close()
  if(job?.id!==editing)return toast('任务已切换，请重新设置',true)
  const settings=readModels('edit')
- if(running(job))act({action:'configure',id:editing,settings},()=>toast('已更新配置，下一轮发言生效'))
+ const speedOnly=!draft&&Object.keys(settings).every(k=>k==='codex_service_tier'||settings[k]===job.settings[k])
+ if(speedOnly&&(!active||active===editing)){
+  if(settings.codex_service_tier===(job.settings.codex_service_tier||'default'))return
+  act({action:'configure',id:editing,settings:{codex_service_tier:settings.codex_service_tier}},
+      ()=>toast('已保存速度，下一次 Codex 调用生效，会话保留'))
+ }
+ else if(running(job))act({action:'configure',id:editing,settings},()=>toast('已更新配置，下一轮发言生效'))
  else{draft=settings;modelBar(job);toast('已暂存，点击继续运行时生效')}
 }
 // All incoming text is untrusted. Never interpret it as markup or a URL.
@@ -317,7 +358,7 @@ function traceView(steps,live=false,panel=make('details','trace')){
  const list=panel.lastElementChild
  while(list.children.length>steps.length)list.lastElementChild.remove()
  const count=k=>steps.filter(s=>s.kind===k).length
- panel.firstElementChild.textContent=(live?'执行中':'过程记录')+' · '+steps.length+' 步（查看 '+count('查看')+' 处 / 命令 '+count('命令')+' 次）'
+ panel.firstElementChild.textContent=(live?'执行中':'过程记录')+' · '+steps.length+' 步（查看 '+count('查看')+' 处 / 命令 '+count('命令')+' 次'+(count('生图')?' / 生图 '+count('生图')+' 次':'')+'）'
  steps.forEach((s,i)=>{
   const key=JSON.stringify(s)
   let el=list.children[i]
@@ -513,12 +554,67 @@ function duration(seconds){
  const n=Math.max(0,Math.floor(seconds)),pad=v=>String(v).padStart(2,'0')
  return (n>=3600?pad(Math.floor(n/3600))+'h ':'')+pad(Math.floor(n/60)%60)+'m '+pad(n%60)+'s'
 }
+// Keep unsent images local to the browser and bind them to the current composer.
+const pendingPics={goal:[],note:[]}
+function renderPics(key){
+ const tray=$(key+'Images'),pics=pendingPics[key]
+ tray.replaceChildren()
+ tray.hidden=!pics.length
+ if(key==='goal')$('goal').required=!pics.length
+ pics.forEach(({url},i)=>{
+  const tile=make('div','pasteTile'),img=make('img')
+  img.src=url;img.alt='待发送图片 '+(i+1)
+  const open=button('','pasteOpen',()=>{
+   $('pasteFull').src=url
+   $('pastePreview').showModal()
+  })
+  open.append(img)
+  const remove=button('×','pasteRemove',()=>{
+   if(busy)return
+   URL.revokeObjectURL(url)
+   pics.splice(i,1)
+   renderPics(key);$(key).focus()
+  })
+  remove.setAttribute('aria-label','移除图片 '+(i+1))
+  tile.append(open,remove);tray.append(tile)
+ })
+ if(pics.length)tray.append(make('small','',pics.length+' 张待发送 · 点击预览'))
+ controls()
+}
+function clearPics(key){
+ for(const pic of pendingPics[key])URL.revokeObjectURL(pic.url)
+ pendingPics[key]=[]
+ renderPics(key)
+}
+$('closePaste').onclick=()=>$('pastePreview').close()
+$('pastePreview').onclose=()=>$('pasteFull').removeAttribute('src')
+for(const key of ['goal','note'])$(key).addEventListener('paste',ev=>{
+ const files=Array.from(ev.clipboardData?.files||[])
+ if(!files.length)return
+ ev.preventDefault()
+ if(busy)return toast('正在发送，请稍后再粘贴',true)
+ const pics=pendingPics[key]
+ if(files.some(f=>!/^image\/(png|jpeg|webp|gif|bmp)$/i.test(f.type)))return toast('请粘贴截图或 PNG、JPEG、WebP、GIF、BMP 图片',true)
+ if(files.length+pics.length>8||[...pics.map(p=>p.file),...files].reduce((n,f)=>n+f.size,0)>16*1024*1024)
+  return toast('一次最多 8 张图片，合计不超过 16 MB',true)
+ for(const file of files)pics.push({file,url:URL.createObjectURL(file)})
+ renderPics(key)
+})
+function encodePic({file}){
+ return new Promise((resolve,reject)=>{
+  const reader=new FileReader()
+  reader.onload=()=>resolve(reader.result.split(',')[1])
+  reader.onerror=()=>reject(Error('图片读取失败，请重新粘贴'))
+  reader.readAsDataURL(file)
+ })
+}
 function controls(){
  const working=running(job)
+ const empty=!$('note').value.trim()&&!pendingPics.note.length
  $('start').disabled=busy||!!active||!online
  set('blocked',active?'请先暂停正在运行的任务':'')
  if(!job)return
- $('submit').disabled=busy||!online||(working?!$('note').value.trim():!!active||(['idle','awaiting_user'].includes(job.state)&&!$('note').value.trim()))
+ $('submit').disabled=busy||!online||(working?empty:!!active||(['idle','awaiting_user'].includes(job.state)&&!job.quota_closed&&empty))
  $('queue').disabled=$('submit').disabled
  $('approve').disabled=busy||!online||!!active
  $('pause').disabled=busy||!!job.pending||!online
@@ -528,15 +624,17 @@ function controls(){
 function render(j,now,first){
  modelBar(j)
  badge($('status'),j.state)
+ if(j.quota_closed)set('status','额度收尾')
  $('permission').className=write(j)?'badge warn':'badge'
  set('permission',j.mode==='demo'?'模拟':write(j)?'执行者可改文件':'只读')
  set('title',j.goal.replace(/\s+/g,' '))
  $('title').title=j.goal+'\n'+j.folder+' · '+modes[j.mode]
- const working=running(j),calling=j.state==='calling',a=j.activity
+ const working=running(j),calling=j.phase==='calling',a=j.activity
  set('round',(working?'第 '+(j.n+1)+' 轮':'已执行 '+j.n+' 轮')+' · 交接 '+j.handoffs+'/'+j.room.cap)
  const elapsed=j.elapsed+(j.since?now-j.since:0)
  const action=a.phase==='调度者巡检中'?a.phase:j.live?.current_action||a.phase||'等待'
- const activity=(calling?names[j.role]+' '+action+' · '+duration(now-j.turn_since)+' / ':'')+'总 '+duration(elapsed)
+ const delay=Math.max(0,Math.ceil((j.retry_at||0)-now))
+ const activity=delay&&j.phase==='ready'?(j.retry_kind==='rate'?'限流':'临时故障')+' · '+delay+' 秒后重试':(calling?names[j.role]+' '+action+' · '+duration(now-j.turn_since)+' / ':'')+'总 '+duration(elapsed)
  set('activity',activity);$('activity').title=activity+(a.pid?' · PID '+a.pid:'')
  $('pulse').classList.toggle('on',working)
  show('actions',working)
@@ -548,17 +646,18 @@ function render(j,now,first){
  $('target').options[2].disabled=!j.approved
  if(!j.approved&&$('target').value==='executor')$('target').value='auto'
  $('status').title=j.reason||''
- $('roomEdit').title='调度者 '+names[j.room.dispatcher]+' · 自动交接 '+j.handoffs+'/'+j.room.cap
+ $('roomEdit').title='调度者 '+names[j.room.dispatcher]+(j.room.continuous?' · 持续模式 · 可编辑每轮提醒':' · 自动交接 '+j.handoffs+'/'+j.room.cap)
+ set('roomEdit',j.room.continuous?(j.room.never_complete?'持续打磨 · 设置':'持续模式 · 设置'):'房间设置')
  set('pause',j.pending?'已预约暂停':'⏸ 本轮后暂停')
  show('relay',j.state==='waiting')
  show('failure',j.state==='failed')
  if(j.state==='failed')set('failure',entries.at(-1)?.msg||'调用失败，请检查系统日志。')
- const key=j.id+j.state
+ const key=j.id+j.state+j.room.continuous
  if(key!==viewKey){
   viewKey=key
-  show('extend',!working)
-  $('note').placeholder=j.state==='awaiting_user'?'输入修改意见，或点击上方按钮批准':j.state==='idle'?'发送新目标，继续群聊':working?'输入纠偏要求，Ctrl + Enter 立即打断…':'输入补充纠偏要求（可选），直接点击继续'
-  set('submit',working?'⚡ 打断并立即听我的':j.state==='awaiting_user'?'发送意见':j.state==='idle'?'发送':'继续运行')
+  show('extend',!working&&!j.room.continuous)
+  $('note').placeholder=j.state==='awaiting_user'?'输入意见、Ctrl+V 贴图，或点击上方批准':j.quota_closed?'额度恢复后可直接继续，或补充说明':j.state==='idle'?'发送新目标，或 Ctrl+V 粘贴图片':working?'Ctrl+V 贴图，Ctrl+Enter 立即打断…':'输入补充要求或 Ctrl+V 贴图（可选）'
+  set('submit',working?'⚡ 打断并立即听我的':j.state==='awaiting_user'?'发送意见':j.state==='idle'&&!j.quota_closed?'发送':'继续运行')
   if(!working){
    $('resumeRange').value=j.limit?'n':'0'
    $('extra').value=j.limit?Math.max(1,j.limit-j.n||j.batch||j.limit):3
@@ -569,7 +668,7 @@ function render(j,now,first){
  context(j,j.log,first)
 }
 function choose(key){
- epoch++;selected=key;draft=null;drawer(false)
+ epoch++;selected=key;draft=null;drawer(false);clearPics('note')
  cursor=0;job=null;turn=1;turnLabel='';entries=[];viewKey=''
  $('target').value='auto';$('log').replaceChildren();$('note').value=''
  show('newer',false);switchTab('feed');show('desk',false)
@@ -618,7 +717,11 @@ async function act(data,success){
  if(busy)return
  busy=true;controls()
  try{
-  const result=await api('/action',data)
+  const key=data.action==='start'?'goal':['note','steer','resume'].includes(data.action)?'note':null
+  const pics=key&&pendingPics[key]
+  if(pics?.length)data.images=await Promise.all(pics.map(encodePic))
+  const result=await api(data.images?'/action-images':'/action',data)
+  if(data.images&&pendingPics[key]===pics)clearPics(key)
   success?.(result);refresh()
  }catch(err){toast(err.message,true)}
  finally{busy=false;controls()}
@@ -641,7 +744,7 @@ function sendMessage(queue){
  const data={action:working?(queue?'note':'steer'):'resume',text,id,target:$('target').value}
  if(!working){
   if(draft)data.settings=draft
-  data.limit=rounds('resumeRange','extra')
+  data.limit=job.room.continuous?0:rounds('resumeRange','extra')
   if(data.limit===null)return
  }
  act(data,()=>{
@@ -660,6 +763,7 @@ function hint(){
 $('access').onchange=hint
 $('mode').onchange=()=>{
  const mode=$('mode').value
+ $('roomSetup').syncRun?.()
  const d=$('roomSetup').querySelector('select')
  if(mode==='desktop')d.value='agy'
  d.disabled=mode==='desktop'
@@ -711,7 +815,7 @@ $('setup').onsubmit=async e=>{
   folder:tidy($('folder').value),limit:rounds('range','limit')}
  if(data.mode!=='demo')data.settings=readModels('initial')
  if(data.limit===null)return
- if(!data.goal)return toast('请输入任务目标',true)
+ if(!data.goal&&!pendingPics.goal.length)return toast('请输入任务目标',true)
  if(data.mode!=='demo'&&!data.folder)return toast('请选择或粘贴项目目录',true)
  try{if(data.mode!=='demo')await discover(data.folder)}catch(err){return toast(err.message,true)}
  data.room=$('roomSetup').read()

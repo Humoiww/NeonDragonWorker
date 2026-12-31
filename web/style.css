@@ -452,3 +452,37 @@ summary{cursor:pointer;overflow-wrap:anywhere}
  .thresholds input[type=number]{width:100%}
  #settingsRoom>.row:last-child{position:sticky;bottom:-14px;padding:9px 0;background:white;border-top:1px solid #e2e6f3}
 }
+
+.imageHelp{display:block;line-height:1.55;color:#54657b;overflow-wrap:anywhere;margin:0 0 10px}
+
+.pasteTray{display:flex;align-items:center;gap:10px;overflow-x:auto;min-width:0;max-width:100%;flex:none;padding:8px 3px}
+#noteImages{background:white;border-top:1px solid var(--line);padding-inline:var(--pad)}
+.pasteTray small{white-space:nowrap;color:#53627a}
+.pasteTile{position:relative;flex:none}
+.pasteTile .pasteOpen{display:block;padding:0;height:64px;width:82px;overflow:hidden;background:#eef1f8;cursor:zoom-in}
+.pasteTile img{width:100%;height:100%;object-fit:contain}
+.pasteTile .pasteRemove{position:absolute;right:-5px;top:-5px;width:22px;min-width:0;height:22px;min-height:0;padding:0;border-radius:50%;background:#283146;color:white;border:1px solid white;line-height:18px}
+.pasteTile .pasteRemove:hover{background:#b52543}
+#pastePreview{width:fit-content;max-width:96vw;padding:10px;background:#171b26;text-align:right}
+#pasteFull{display:block;margin:9px auto 0;max-height:78dvh;max-width:88vw;object-fit:contain}
+
+#roomFields>label:first-child,#roomSetup>label:first-child{display:flex;align-items:center;gap:7px;font-weight:650;color:#4439af;margin:10px 0 4px}
+input[name=continuous]{width:auto;margin:0;accent-color:#5849db}
+.direction{margin:8px 0 14px}
+.direction textarea{width:100%;min-height:88px;resize:vertical;margin:5px 0}
+.direction small{color:#52637a;line-height:1.5}
+
+.speedInfo{display:block;margin:4px 0 2px;color:#53617a;line-height:1.5;font-size:12px;overflow-wrap:anywhere}
+.speedInfo.fastOn{color:#975000;font-weight:600}
+#modelDialog{max-height:92dvh;overflow:auto}
+#modelDialog .modelGroup select{min-width:0;width:100%}
+#modelDialog .row:last-child{position:sticky;bottom:0;background:white;padding-block:5px}
+@media(max-width:650px){#modelDialog .models{grid-template-columns:minmax(0,1fr)}}
+
+.direction label:first-child{display:flex;gap:7px;align-items:flex-start;margin-bottom:10px;line-height:1.55;color:#4439af}
+.direction input[name=never_complete]{flex:none;width:auto;margin:4px 0 0;accent-color:#5849db}
+
+.weeklyFloor{background:#f5f7fe;border:1px solid #dfe3f5;border-radius:10px;padding:10px 12px;margin:10px 0}
+.weeklyFloor label{display:flex;align-items:center;justify-content:space-between;gap:8px;color:#40359b;font-weight:600}
+.weeklyFloor input[type=number]{width:76px;margin:0;flex:none}
+.weeklyFloor small{display:block;color:#52637a;line-height:1.55;margin-top:5px}

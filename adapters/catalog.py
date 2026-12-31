@@ -1,5 +1,6 @@
 """Read only the CLI model catalog and quota fields. Never persist account replies."""
 import json
+import math
 import queue
 import re
 import subprocess
@@ -49,9 +50,20 @@ def agy_usage(raw):
     return rows
 
 
+def fast_tier(model):
+    """Expose only an advertised Fast tier. Never assume a fixed multiplier."""
+    tiers=model.get('serviceTiers') or []
+    tier=next((t for t in tiers if isinstance(t,dict) and t.get('id')=='priority'),None)
+    if tier is None and 'fast' not in (model.get('additionalSpeedTiers') or []): return None
+    description=str((tier or {}).get('description') or '')
+    match=re.search(r'(?<![\d.])(\d+(?:\.\d+)?)\s*[x×]\s*(?:speed|速度|加速)',description,re.I)
+    return dict(multiplier=match[1] if match else '',
+                increased=bool(re.search(r'increased usage|增加用量|消耗更多',description,re.I)))
+
+
 def codex_models(result):
     return [dict(id=m['id'],name=m.get('displayName') or m['id'],default=bool(m.get('isDefault')),
-                 effort=m.get('defaultReasoningEffort') or '',
+                 fast=fast_tier(m),effort=m.get('defaultReasoningEffort') or '',
                  levels=[v['reasoningEffort'] for v in m.get('supportedReasoningEfforts',[])
                          if v.get('reasoningEffort') in LEVELS])
             for m in result.get('data',[]) if m.get('id') and not m.get('hidden')]
@@ -63,7 +75,11 @@ def codex_usage(result):
     for key in ('primary','secondary'):
         w=rates.get(key)
         if not w or w.get('usedPercent') is None: continue
-        windows.append(dict(label=key,left=min(100,max(0,100-float(w['usedPercent']))),
+        if isinstance(w['usedPercent'],bool): continue
+        try: used=float(w['usedPercent'])
+        except (TypeError,ValueError,OverflowError): continue
+        if not math.isfinite(used) or used<0: continue
+        windows.append(dict(label=key,left=max(0,100-used),
                             minutes=w.get('windowDurationMins'),reset=w.get('resetsAt')))
     credits=rates.get('credits') or {}
     balance=None
@@ -159,13 +175,14 @@ def agy(command):
     return (agy_models if command=='models' else agy_usage)(out.decode('utf8',errors='replace'))
 
 
-def get(force=False):
-    # This lock only coordinates HTTP readers, never the task scheduler.
+def get(force=False,*,usage_only=False):
+    # Serialize refreshes across UI and scheduler, outside the job transaction.
     with LOCK:
         now=time.monotonic()
         version=generation
-        models=force or now>=CACHE.get('models_until',0)
+        models=not usage_only and (force or now>=CACHE.get('models_until',0))
         usage=force or now>=CACHE.get('usage_until',0) or version!=CACHE.get('generation')
+        if usage_only and time.time()-CACHE.get('checked',0)>25: usage=True
         if models or usage:
             with ThreadPoolExecutor(max_workers=3) as pool:
                 work={'codex':pool.submit(codex,models,usage)}
@@ -182,5 +199,37 @@ def get(force=False):
             if usage:
                 CACHE.update(usage=dict(agy=data.get('usage',[]),codex=cx.get('usage',{})),
                              generation=version,usage_until=now+40,checked=time.time())
-        return dict(models=CACHE['models'],usage=CACHE['usage'],checked=CACHE['checked'],
+        return dict(models=CACHE.get('models',{}),usage=CACHE['usage'],checked=CACHE['checked'],
                     defaults={k:c.CFG.get(k,'') for k in ('agy_model','codex_model','agy_effort','codex_effort')})
+
+
+def low_weekly_quota(settings,threshold):
+    if threshold<=0: return None
+    try:
+        usage=get(usage_only=True)['usage']
+        weekly=[w for w in usage.get('agy') or [] if w.get('minutes')==10080]
+        model=(settings.get('agy_model') or '').lower()
+        other='claude' in model or 'gpt' in model
+        def pool(w):
+            group=str(w.get('group','')).lower()
+            if 'gemini' in group: return 'Gemini'
+            if 'claude' in group or 'gpt' in group: return 'Claude/GPT'
+            return ''
+        target='Claude/GPT' if other else 'Gemini'
+        # Never substitute a known opposite pool for a missing weekly window.
+        if any(pool(w) for w in weekly): weekly=[w for w in weekly if pool(w)==target]
+        candidates=[('agy',w.get('group') or target,w) for w in weekly]
+        candidates.extend(('codex','Codex',w) for w in (usage.get('codex') or {}).get('windows',[])
+                          if w.get('minutes')==10080)
+        hits=[]
+        for role,name,w in candidates:
+            left=w.get('left')
+            if type(left) in (int,float) and 0<=left<=threshold:
+                hits.append(dict(role=role,pool=name,left=left,threshold=threshold))
+        return min(hits,key=lambda h:h['left'],default=None)
+    except (OSError,RuntimeError,ValueError,TypeError,KeyError,AttributeError,subprocess.SubprocessError,queue.Empty):
+        return None
+
+
+def quota_reason(hit):
+    return f"{hit['role'].upper()} · {hit['pool']} 周剩余 {hit['left']:g}% ≤ {hit['threshold']}%"

@@ -33,6 +33,7 @@ class Live:
         self.messages={}
         self.index={}
         self.attempt=0
+        self.pending_images=set()
 
     def touch(self):
         with self.lock: self.last_event_at=time.monotonic()
@@ -43,6 +44,7 @@ class Live:
             self.steps.clear()
             self.index.clear()
             self.messages.clear()
+            self.pending_images.clear()
             self.cid=''
             self.action='连接中'
             self.attempt=attempt
@@ -59,7 +61,7 @@ class Live:
                     if row.get(k): out[k]=row[k][:width] if k=='detail' else row[k][-width:]
                 return out
             active=next((compact(x,200) for x in reversed(self.steps)
-                         if x['kind'] in ('命令','工具','查看') and x.get('code') is None
+                         if x['kind'] in ('命令','工具','查看','生图') and x.get('code') is None
                          and x['state'].lower() not in ('done','finished','completed','success','succeeded','failed','cancelled','error')),None)
             partial=next(reversed(self.messages.values()),'')
             progress=next((x.get('detail','') for x in reversed(self.steps) if x['kind']=='进度' and x.get('detail')),'')
@@ -94,6 +96,16 @@ class Live:
         if code is not None: row['code']=code
         self.action=kind
 
+    def image_result(self,text,final=False):
+        # invoke_subagent DONE acknowledges launch. Its path arrives later.
+        if not self.pending_images: return
+        paths=re.findall(r'(?:file:///|[A-Za-z]:[\\/]|/)[^\n\x60<>"]*?\.(?:png|jpe?g|webp|gif|bmp)\b',str(text),re.I)
+        if not paths and not final: return
+        for key in self.pending_images:
+            self.step(key,'生图','🎨 Nano Banana · image-generator',
+                      state='DONE' if paths else 'finished',output='\n'.join(paths))
+        self.pending_images.clear()
+
     def feed(self,o):
         with self.lock:
             self.last_event_at=time.monotonic()
@@ -106,6 +118,8 @@ class Live:
             if event in ('init','thread.started','turn.started'):
                 self.step(None,'连接','开始发言' if event=='turn.started' else '会话已连接')
                 return
+            if event=='result':
+                self.image_result(d.get('response',''),final=True)
             if event=='result' or not event:
                 return d
             if event in ('turn.failed','error','turn.completed'):
@@ -124,6 +138,20 @@ class Live:
                 return
             tool=i.get('tool_info') or i.get('tool_call') or {}
             name=i.get('tool_name') or tool.get('name') or i.get('tool')
+            agents=(i.get('subagent_info') or {}).get('subagents',[])
+            images=[a for a in agents if isinstance(a,dict) and a.get('type_name')=='image-generator']
+            if images or name in ('generate_image','image-generator') or typ in ('generate_image','image_generation'):
+                brief='\n'.join(str(a.get('initial_prompt','')) for a in images) or tool.get('arguments') or i.get('input') or i.get('arguments')
+                output=i.get('output') or i.get('result') or tool.get('output')
+                if images and key and not i.get('error') and not tool.get('error'):
+                    if str(state).lower() in ('done','completed') and not output:
+                        self.pending_images.add(key)
+                        state='ACTIVE'
+                    elif str(state).lower() in ('failed','cancelled','error'):
+                        self.pending_images.discard(key)
+                self.step(key,'生图','🎨 Nano Banana · image-generator',brief,
+                          'failed' if i.get('error') or tool.get('error') else state,output)
+                return
             if name or 'command' in typ or 'image' in typ or typ in ('file_change','web_search','mcp_tool_call','tool_call','tool_result'):
                 args=(tool.get('parameters') or tool.get('arguments') or tool.get('input') or i.get('input') or i.get('parameters') or
                       i.get('arguments') or i.get('command') or i.get('changes') or i.get('query') or i.get('path'))
@@ -144,6 +172,7 @@ class Live:
             if isinstance(text,str) and text:
                 k=key or (self.attempt,'body')
                 self.messages[k]=(self.messages.get(k,'') if i.get('text_delta') else '')+text
+                self.image_result(self.messages[k])
                 self.step(k,'说明','公开发言',state=state)
                 self.action='撰写回复'
             elif event.startswith('item.') or event=='step_update':

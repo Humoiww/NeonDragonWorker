@@ -1,4 +1,10 @@
-# AGY 与 Codex 协作协议 v2.0.2
+# AGY 与 Codex 协作协议 v2.0.3
+
+## 生图与改图
+
+本机一次单图探针在 `--mode plan --sandbox --output-format stream-json -p` 下成功。开启 image_gen 无需放宽调度权限。仅为有明确视觉需求的回合调用内置 image-generator，改图用现有截图的绝对路径，输出默认制品目录。执行者只在派单明确要求且获读写授权时另存工作副本。禁止直接修改项目原件，禁止用生成图冒充实拍。关闭时 Worker 明令禁止生成，跳过采集。旁路巡检强制关闭此项，不挂载额外目录，不续接历史，使用只读 plan、严格工具审批和无工具提示。CLI 对工具权限的实际执行取决于本机版本。
+
+流事件 `step_update` 中的 `tool_name=invoke_subagent` 配合 `subagent_info.subagents[].type_name=image-generator` 标识生图。initial_prompt 为需求摘要。子代理 DONE 只说明派发完成，子会话 ID 和 log_uri 不是主会话或图片。最终路径由 agent_response.text_delta 及 result.response 返回。本机 JPG 落在 `~/.gemini/antigravity-cli/brain/<主会话 ID>/`，另兼容 antigravity 路径。无需手动复制。
 
 运行 `agy login --status`、`codex login status` 检查本机登录。Windows 回退路径为 %LOCALAPPDATA%\agy\bin\agy.exe 和 %LOCALAPPDATA%\Programs\OpenAI\Codex\bin\codex.exe。
 
@@ -6,7 +12,7 @@
 
 AGY 调度直接以真实项目为当前目录，使用 `--mode plan --sandbox --add-dir <房间 dispatch>`。只有 AGY 在读写模式担任执行者时才用 auto。升级后原先使用项目镜像的 AGY 会话首次运行会从共享记录重建。Codex 调度以 dispatch 为工作区，执行者在实际项目内按房间授权工作。
 
-SKILLS.md 合并选中的技能入口，并列出外部参考目录绝对路径。Worker 不复制项目、技能树或参考目录。只有 AGY plan 使用 --add-dir 挂载选中的技能根和参考目录。Codex 与 AGY auto 不接收这些额外目录。AGY 只读调度仅使用 read_file 核对文件、图片和既有测试证据，禁止运行命令或写计划。宿主将调度摘要追加到 dispatch/BOARD.md。实际读取范围仍由原生沙箱决定。执行者收到独立的 dispatch 副本。
+SKILLS.md 合并选中的技能入口，并列出外部参考目录绝对路径。Worker 不复制项目、技能树或参考目录。只有 AGY plan 使用 --add-dir 挂载选中的技能根和参考目录。Codex 与 AGY auto 不接收这些额外目录。默认情况下，AGY 只读调度仅使用 read_file 核对文件、图片和既有测试证据，禁止运行命令或写计划。宿主将调度摘要追加到 dispatch/BOARD.md。实际读取范围仍由原生沙箱决定。执行者收到独立的 dispatch 副本。
 
 调度回合前后比较项目的相对路径、大小、纳秒修改时间。排除 .git、node_modules、__pycache__、链接及运行库。变化会触发告警和挂起，不自动回滚。外部编辑也会触发，保持大小与时间的修改可能漏检。隔离依赖本机 CLI 沙箱，不能替代独立系统账户。联网开关向双方发送工具策略，并配置 Codex 工作区网络和搜索。AGY --sandbox 与第三方 MCP 的具体限制由客户端决定，开关不提供系统级断网。
 
@@ -55,7 +61,8 @@ SQLite 在原 events 表新增 trace 和 interrupted，旧记录的过程为空�
 4. 如果返回 calling 或 ready，表示等待超时而非提交失败。只能执行不带票据的 `.\Bridge.bat --wait 15` 再次领取。不要重发之前的票据。追加要求、暂停或停止会使原票据失效。
 5. 任务 ID 发生变化或者显示 paused、idle、awaiting_user、failed 时停止。网页暂停或停止只会废弃桌面票据与终止调度器自己启动的 CLI，无法杀掉外部桌面会话。
 
+## 周限额与调度者交接
 
+AGY 默认、Gemini 和 orchestrator 只看 Gemini 周池，Claude 或 GPT 看 Claude/GPT 周池。仅在周窗口均无可识别分组名时检查全部周项。Codex 独立检查周窗口，短时窗口不参与保护。
 
-
-
+任一有效周剩余不高于 quota_floor（默认 2%，0 关闭）时，调度者停止派单和生图，列出已验收的文件路径、未完成事项和恢复后的首步，末尾给出 COMPLETE。若额度已耗尽，恢复后先核对宿主交接、transcript.md 与实际文件，再继续。

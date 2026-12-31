@@ -6,11 +6,16 @@ from contextlib import redirect_stdout
 from core import engine as e
 from adapters import clients as c
 import worker
+from adapters.catalog import low_weekly_quota as quota_check
 
 ORDER='【本步单一目标】核对 A 与 B【保护红线】不覆盖【根因定位与施工要求】检查记录【必交验收证据】测试结果\n[DISPATCH]'
 
 class TestWorker(unittest.TestCase):
     def setUp(self):
+        # Never query a real account in a simulated turn.
+        quota=patch.object(e.catalog,'low_weekly_quota',return_value=None)
+        self.quota=quota.start()
+        self.addCleanup(quota.stop)
         self.tmp=tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.project=Path(self.tmp.name)/'project'
@@ -20,7 +25,7 @@ class TestWorker(unittest.TestCase):
         self.p.start()
         self.addCleanup(self.p.stop)
     def start(self,mode='desktop',n=2):
-        return e.start(mode,'中文任务',str(self.project),n,options=dict(first=False,rules=[]))['id']
+        return e.start(mode,'中文任务',str(self.project),n,options=dict(first=False,rules=[],continuous=False))['id']
     def reply(self,action='dispatch'):
         ticket=e.read()['ticket']
         (e.DATA/(ticket+'.json')).write_text(ORDER if action=='dispatch' else '[ASK_USER] 确认',encoding='utf8')
@@ -321,6 +326,10 @@ pathlib.Path(sys.argv[1]).write_text('clean',encoding='utf8') if not sys.argv[2]
                 self.assertEqual(resp.read(),b'picture')
                 self.assertEqual(resp.headers['Content-Type'],'image/png')
                 self.assertEqual(resp.headers['X-Content-Type-Options'],'nosniff')
+        generated=image.parent/'dispatch'/'generated'/'sample.png'
+        generated.parent.mkdir(parents=True,exist_ok=True)
+        generated.write_bytes(b'gallery')
+        self.assertEqual(get(urlbase+'dispatch/generated/sample.png'),b'gallery')
         outside=image.parent.parent/'other.png'
         outside.write_bytes(b'private')
         for path in ('../other.png',str(outside),'transcript.md','file://remote/share.png','a/../'+image.name):
@@ -537,6 +546,7 @@ time.sleep(30)""")
 
 
     def cli(self,goal='audit',**cfg):
+        cfg.setdefault('continuous',False)
         with patch.object(c,'binary',return_value='fake'):
             return e.start('cli',goal,str(self.project),access='workspace-write',options=cfg)['id']
 
@@ -857,7 +867,7 @@ print(json.dumps(dict(type='item.completed',item=dict(type='agent_message',text=
         with patch.object(c.patrol.Monitor,'due',trigger),patch.object(c,'inspect_turn',return_value=(verdict,'diagnosis','deliver now')) as inspect,patch.object(c,'launch',wraps=c.launch) as launch:
             e.step()
             self.assertEqual(launch.call_count,1)
-            self.assertEqual(inspect.call_count,0 if verdict=='timeout' else 1)
+            self.assertEqual(inspect.call_count,0 if verdict in ('timeout','quota') else 1)
         j=e.read()
         self.assertEqual(j['thread_id'],'preserved')
         return j
@@ -994,7 +1004,7 @@ print(json.dumps(dict(event='result',response='[ASK_USER]')))""")
 
     def test_isolated_patrol_cli(self):
         for role in ('codex','agy'):
-            cfg=dict(dispatcher=role,dispatch_dir=self.project,models={},order=ORDER)
+            cfg=dict(dispatcher=role,dispatch_dir=self.project,models=dict(image_gen=True),order=ORDER)
             seen=[]
             def fake(*args):
                 seen.append(args)
@@ -1006,6 +1016,8 @@ print(json.dumps(dict(type='item.completed',item=dict(type='agent_message',id='m
             self.assertEqual(seen[0][4:6],('read-only',''))
             self.assertIn('保护红线',seen[0][2])
             self.assertFalse(seen[0][7]['mounts'])
+            self.assertFalse(seen[0][7]['image_gen'])
+            self.assertTrue(seen[0][7]['inspection'])
 
     def test_protected_file_creation_removal_and_legacy_defaults(self):
         folder=self.project/'Views'
@@ -1025,7 +1037,7 @@ print(json.dumps(dict(type='item.completed',item=dict(type='agent_message',id='m
         e.change(legacy)
         job=e.read(k)
         self.assertTrue(job['room']['patrol'])
-        self.assertEqual([job['room'][f] for f in e.room.LIMITS],[20,100,5,2,3])
+        self.assertEqual([job['room'][f] for f in e.room.LIMITS],[20,100,5,2,3,2])
 
     def test_early_timeout_no_replay(self):
         self.cli()
@@ -1040,3 +1052,500 @@ sys.exit(2)""")
         e.control(j['id'],'approve')
         self.assertFalse(e.read()['approved'])
 
+
+    def brain(self,cid='agy-id',product='antigravity-cli'):
+        home=Path(self.tmp.name)
+        mock=patch.object(Path,'home',return_value=home)
+        mock.start()
+        self.addCleanup(mock.stop)
+        root=home/'.gemini'/product/'brain'/cid
+        root.mkdir(parents=True,exist_ok=True)
+        return root
+
+    def test_image_switch(self):
+        k=self.cli(first=False)
+        self.assertFalse(e.read()['room']['image_gen'])
+        self.turn(ORDER)
+        e.control(k,'pause')
+        e.change(lambda j:dict(j,thread_id='kept'))
+        old=e.read()
+        self.assertTrue(old['conversation'])
+        e.control(k,'configure',options=dict(image_gen=True))
+        j=e.read()
+        self.assertEqual((j['conversation'],j['thread_id'],j['role']),('','kept',old['role']))
+        self.assertTrue(j['room']['image_gen'])
+        with self.assertRaises(ValueError): e.control(k,'configure',options=dict(image_gen='false'))
+        e.control(k,'configure',options=dict(image_gen=False,network=True))
+        self.assertFalse(e.read()['thread_id'])
+
+    def test_image_mode(self):
+        for enabled in (False,True):
+            for access,mode in [('read-only','plan'),('workspace-write','auto')]:
+                args,_=c.arguments('agy','agy.exe','prompt',self.project,access,'','',dict(image_gen=enabled))
+                self.assertEqual(args[args.index('--mode')+1],mode)
+                self.assertIn('--sandbox',args)
+                self.assertEqual('禁止生图' in args[-1],not enabled)
+        args,_=c.arguments('agy','agy.exe','prompt',self.project,'read-only','','',dict(image_gen=True,inspection=True))
+        self.assertIn('strict',args[args.index('--settings')+1])
+        self.assertIn('禁止生图',args[-1])
+
+    def test_image_events(self):
+        l=c.Live()
+        a=dict(type_name='image-generator',initial_prompt='blue circle')
+        row=dict(step_type='subagent',step_index=2,tool_name='invoke_subagent',conversation_id='main',
+                 subagent_info=dict(subagents=[a]))
+        l.feed(dict(event='step_update',step_update=dict(row,state='ACTIVE')))
+        self.assertEqual(l.telemetry()['active']['kind'],'生图')
+        a['conversation_id']='child'
+        l.feed(dict(event='step_update',step_update=dict(row,state='DONE')))
+        self.assertEqual(l.cid,'main')
+        self.assertEqual(l.telemetry()['active']['kind'],'生图')
+        l.feed(dict(event='step_update',step_update=dict(step_type='agent_response',step_index=5,text_delta='C:/brain/main/circle.jpg')))
+        self.assertIn('circle.jpg',l.trace()[0]['output'])
+        self.assertIsNone(l.telemetry()['active'])
+        self.assertEqual(l.trace()[0]['detail'],'blue circle')
+        self.assertTrue(e.verified(dict(goal='概念图',notes=[],room=dict(image_gen=True)),l.trace()))
+        self.assertFalse(e.verified(dict(goal='实拍验图',notes=[],room=dict(image_gen=True)),l.trace()))
+        l.feed(dict(event='step_update',step_update=dict(step_index=3,state='DONE',tool_name='generate_image',output='a.png')))
+        self.assertEqual(l.trace()[-1]['kind'],'生图')
+
+    def test_image_collision_and_paths(self):
+        d=self.brain(product='antigravity')
+        src=d/'image name.jpg'
+        src.write_bytes(b'old')
+        before=e.artifacts.scan('agy-id')
+        def collect(text,trace=None):
+            return e.artifacts.collect(self.project,'agy-id',before,text,trace or [])
+        self.assertEqual(collect('none'),'none')
+        uri=src.as_uri()
+        for ref in (uri,src.as_posix(),str(src).replace('/','\\')):
+            self.assertEqual(collect('![test]('+ref+')'),'![test](dispatch/generated/image_name.jpg)')
+        trace=[dict(kind='生图',output=uri)]
+        self.assertIn('![',collect('trace only',trace))
+        self.assertNotIn(uri,trace[0]['output'])
+        src.write_bytes(b'updated')
+        for action in e.room.ACTIONS:
+            for tail in ('['+action+']','```ndw-decision\n{"action":"'+action+'","summary":"ok"}\n```'):
+                msg=collect('report\n'+tail)
+                self.assertTrue(msg.endswith(tail))
+                self.assertIn('dispatch/generated/image_name_1.jpg',msg)
+                self.assertEqual(e.room.decision(msg)[0],action)
+        out=self.project/'dispatch'/'generated'
+        self.assertEqual(sorted(p.read_bytes() for p in out.iterdir()),[b'old',b'updated'])
+
+    def test_image_boundaries(self):
+        d=self.brain()
+        other=d.parent/'other'
+        other.mkdir()
+        private=other/'secret.png'
+        private.write_bytes(b'private')
+        for bad in ('','..','..\\other','../other','agy-id/../other','C:other','a.b'):
+            self.assertEqual(e.artifacts.scan(bad),{})
+        self.assertEqual(e.artifacts.collect(self.project,'agy-id',{},str(private),[]),str(private))
+        (d/'hard.png').hardlink_to(private)
+        self.assertEqual(e.artifacts.scan('agy-id'),{})
+        try: (d/'link.png').symlink_to(private)
+        except OSError:
+            if sys.platform!='win32': raise
+            subprocess.run(['cmd.exe','/d','/c','mklink','/J',str(d.parent/'alias'),str(other)],check=True,capture_output=True)
+            self.assertEqual(e.artifacts.scan('alias'),{})
+        self.assertEqual(e.artifacts.scan('agy-id'),{})
+
+    def test_image_dispatch_and_mirror(self):
+        d=self.brain()
+        self.cli(first=False,image_gen=True)
+        def generate(role,prompt,cwd,**kw):
+            self.assertTrue(kw['settings']['image_gen'])
+            self.assertIn('Nano Banana',prompt)
+            (d/'concept.webp').write_bytes(b'art')
+            return ORDER,'agy-id'
+        with patch.object(c,'ask',side_effect=generate): e.step()
+        j=e.read()
+        self.assertEqual(j['role'],'codex')
+        self.assertIn('dispatch/generated/concept.webp',j['log'][-1]['msg'])
+        call=self.turn('done')
+        img=e.directory(j)/'inputs'/'dispatch'/'generated'/'concept.webp'
+        self.assertEqual(img.read_bytes(),b'art')
+        self.assertIn(str(img.parent),call.args[1])
+        self.assertFalse(call.kwargs['settings']['image_gen'])
+
+    def test_checkpoint_image(self):
+        d=self.brain()
+        self.cli(image_gen=True)
+        l=c.Live()
+        l.cid='agy-id'
+        j=e.read()
+        (d/'draft.png').write_bytes(b'draft')
+        e.checkpoint(j,l)
+        self.assertIn('dispatch/generated/draft.png',j['log'][-1]['msg'])
+        self.assertTrue(j['log'][-1]['interrupted'])
+
+    def test_no_image_collection_when_disabled(self):
+        d=self.brain()
+        (d/'old.png').write_bytes(b'ignored')
+        self.cli(first=False)
+        call=self.turn(ORDER)
+        self.assertFalse(call.kwargs['settings']['image_gen'])
+        self.assertFalse((e.directory(e.read())/'dispatch'/'generated').exists())
+
+    def test_image_executor_and_guard(self):
+        d=self.brain()
+        self.cli(first=False,dispatcher='codex',image_gen=True)
+        self.turn(ORDER)
+        call=self.turn('done')
+        self.assertTrue(call.kwargs['settings']['image_gen'])
+        self.assertIn('指定工作子目录',call.args[1])
+        self.assertEqual(call.kwargs['access'],'workspace-write')
+
+    def test_image_snapshot_and_guard(self):
+        d=self.brain()
+        (d/'old.png').write_bytes(b'not referenced')
+        self.cli(first=False,image_gen=True)
+        e.change(lambda j:dict(j,conversation='agy-id'))
+        def fake(*args,**kw):
+            (self.project/'changed.txt').write_bytes(b'unexpected')
+            (d/'new.png').write_bytes(b'new')
+            return ORDER,'agy-id'
+        with patch.object(c,'ask',side_effect=fake): e.step()
+        j=e.read()
+        self.assertEqual(j['state'],'awaiting_user')
+        self.assertIn('越权',j['reason'])
+        self.assertEqual([p.name for p in (e.directory(j)/'dispatch'/'generated').iterdir()],['new.png'])
+
+    def test_paste_http(self):
+        import base64
+        png='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='
+        http=worker.ThreadingHTTPServer(('127.0.0.1',0),worker.Handler)
+        threading.Thread(target=http.serve_forever,daemon=True).start()
+        self.addCleanup(http.server_close)
+        self.addCleanup(http.shutdown)
+        url='http://127.0.0.1:'+str(http.server_port)
+        def post(images):
+            body=json.dumps(dict(action='start',mode='demo',goal='',folder='',images=images)).encode()
+            req=urllib.request.Request(url+'/action-images',body,{'X-Worker':worker.TOKEN})
+            return json.load(urllib.request.urlopen(req))
+        for bad in (['WA=='],[png]*9,['<svg>'],[]):
+            with self.assertRaises(urllib.error.HTTPError): post(bad)
+        key=post([png,png])['id']
+        j=e.read()
+        self.assertEqual(j['goal'].count('dispatch/pasted/'),2)
+        path=j['goal'].split('](')[1].split(')')[0]
+        self.assertEqual(urllib.request.urlopen(url+'/project-media?job='+key+'&path='+path).read(),base64.b64decode(png))
+        self.assertNotIn(png,str(j))
+
+    def test_paste_resume_and_mirror(self):
+        key=self.cli(first=False)
+        e.control(key,'pause')
+        raw=b'image'
+        e.control(key,'resume',images=[('png',raw)])
+        call=self.turn(ORDER)
+        self.assertIn('dispatch/pasted/',call.args[1])
+        call=self.turn('ok')
+        root=e.directory(e.read())
+        self.assertEqual(next((root/'inputs/dispatch/pasted').glob('*.png')).read_bytes(),raw)
+        self.assertIn(str(root/'inputs/dispatch/pasted'),call.args[1])
+        self.assertFalse(list(self.project.iterdir()))
+
+    def test_continuous_until_verified(self):
+        self.assertTrue(e.room.options(self.project,dict(rules=[]))['continuous'])
+        k=self.cli('模型验图',continuous=True,never_complete=False,cap=1)
+        self.turn('[COMPLETE]')
+        self.assertEqual(e.read()['state'],'ready')
+        for i in range(4):
+            self.turn(ORDER)
+            self.assertEqual(e.read()['role'],'codex')
+            self.turn('[ASK_USER] 基线' if i==0 else 'deliver')
+            self.assertEqual(e.read()['state'],'ready')
+        self.turn('[MILESTONE] ok')
+        self.turn('[ASK_USER] 请审批')
+        self.assertEqual(e.read()['state'],'ready')
+        self.turn('[COMPLETE]',True,True)
+        self.assertEqual(e.read()['state'],'idle')
+        e.control(k,'configure',options=dict(continuous=False))
+        e.control(k,'resume','new')
+        self.turn('[ASK_USER] 请审批')
+        self.assertEqual(e.read()['state'],'awaiting_user')
+
+    def test_continuous_timeout_and_stop(self):
+        k=self.cli(continuous=True)
+        def timeout(*args,**kw):
+            c.ACTIVE[kw['ticket']]['live'].cid='same'
+            raise c.patrol.Suspend('timeout',timeout=True)
+        with patch.object(c,'ask',side_effect=timeout): e.step()
+        j=e.read()
+        self.assertEqual((j['state'],j['conversation']),('ready','same'))
+        e.control(k,'stop')
+        self.assertEqual(e.read()['state'],'paused')
+
+    def test_recurring_reminder(self):
+        key=self.cli(continuous=True)
+        self.assertEqual(e.read()['room']['agy_reminder'],'')
+        e.control(key,'reminder','test focus')
+        call=self.turn(ORDER)
+        self.assertIn('test focus',call.args[1])
+        self.assertNotIn('test focus',self.turn('ok').args[1])
+        j=e.read()
+        e.control(key,'reminder','new focus')
+        self.assertEqual(j['conversation'],e.read()['conversation'])
+        call=self.turn('[ASK_USER]')
+        self.assertIn('new focus',call.args[1])
+        self.assertNotIn('test focus',call.args[1])
+        self.assertIn('new focus',call.kwargs['rebuild']())
+        self.assertIn('new focus',e.request(e.read(),True))
+        with self.assertRaises(ValueError): e.control(key,'reminder','x'*1501)
+        e.control(key,'reminder','')
+        self.assertNotIn('new focus',self.turn(ORDER).args[1])
+
+    def test_service_tier_catalog(self):
+        models=e.catalog.codex_models(dict(data=[
+            dict(id='a',serviceTiers=[dict(id='priority',description='1.5x speed')]),
+            dict(id='b',serviceTiers=[dict(id='priority',description='2x speed, increased usage')]),
+            dict(id='c',additionalSpeedTiers=['fast']),
+            dict(id='d',serviceTiers=[])]))
+        self.assertEqual([m['fast'] for m in models],[
+            dict(multiplier='1.5',increased=False),dict(multiplier='2',increased=True),
+            dict(multiplier='',increased=False),None])
+
+    def test_service_tier_arguments(self):
+        for cid in ('','keep'):
+            for tier in ('default','priority'):
+                cfg=dict(codex_model='test',codex_service_tier=tier)
+                args,_=c.arguments('codex','codex.exe','prompt',self.project,'read-only',cid,'out',cfg)
+                self.assertIn('service_tier="'+tier+'"',args)
+                self.assertEqual('resume' in args,bool(cid))
+                self.assertEqual(args[-1],'-')
+                if cid:self.assertEqual(args[-2],cid)
+                args,_=c.arguments('agy','agy.exe','prompt',self.project,'read-only',cid,'out',cfg)
+                self.assertNotIn('service_tier',' '.join(args))
+        self.assertRaises(ValueError,e.settings,dict(codex_service_tier='invalid'))
+        self.assertRaises(ValueError,e.settings,dict(codex_service_tier='priority'))
+
+    def test_speed_live_session(self):
+        key=self.cli(first=False)
+        e.control(key,'configure',models=dict(codex_model='test',codex_effort='high'))
+        self.turn(ORDER)
+        e.change(lambda j:dict(j,thread_id='same-thread'))
+        def switch(role,prompt,cwd,**kw):
+            self.assertEqual(kw['conversation'],'same-thread')
+            self.assertEqual(kw['settings']['codex_service_tier'],'default')
+            e.control(key,'configure',models=dict(codex_service_tier='priority'))
+            j=e.read()
+            self.assertEqual(j['turn_settings']['codex_service_tier'],'default')
+            self.assertEqual(j['settings']['codex_service_tier'],'priority')
+            self.assertEqual((j['conversation'],j['thread_id']),('agy-id','same-thread'))
+            return 'done','same-thread'
+        with patch.object(c,'ask',side_effect=switch): e.step()
+        self.turn(ORDER)
+        call=self.turn('done')
+        self.assertEqual(call.kwargs['conversation'],'same-thread')
+        self.assertEqual(call.kwargs['settings']['codex_service_tier'],'priority')
+        e.control(key,'configure',models=dict(codex_service_tier='default'))
+        self.assertEqual(e.read()['thread_id'],'codex-id')
+
+    def test_night_power_thread(self):
+        from unittest.mock import Mock,call
+        import ctypes
+        stop=threading.Event()
+        rows=iter([None,dict(state='ready'),dict(state='calling'),dict(state='waiting'),dict(state='paused'),dict(state='calling')])
+        def read(**kw):
+            j=next(rows)
+            if j and j['state']=='calling' and len(api.call_args_list)==2: stop.set()
+            return j
+        api=Mock(return_value=1)
+        dll=Mock()
+        dll.kernel32.SetThreadExecutionState=api
+        with patch.object(sys,'platform','win32'),patch.object(ctypes,'windll',dll,create=True),patch.object(e,'read',side_effect=read),patch.object(e,'step'),patch.object(stop,'wait',side_effect=lambda _:stop.is_set()):
+            worker.loop(stop)
+        self.assertEqual(api.call_args_list,[call(0x80000001),call(0x80000000)]*2)
+
+    def test_night_continues_and_can_stop(self):
+        k=self.cli(continuous=True)
+        old={}
+        e.room.defaults(old)
+        self.assertTrue(old['never_complete'])
+        with self.assertRaises(ValueError): e.room.options(self.project,dict(never_complete='yes'))
+        self.turn(ORDER)
+        self.turn('delivered')
+        call=self.turn('[COMPLETE]',True,True)
+        self.assertNotIn('COMPLETE',call.args[1])
+        self.assertIn('材质节点',call.args[1])
+        j=e.read()
+        self.assertEqual((j['state'],j['role']),('ready','agy'))
+        self.assertIn('深化',j['review_reason'])
+        e.control(k,'reminder',text='focus',options={'never_complete':False})
+        self.turn('[COMPLETE]',True,True)
+        self.assertEqual(e.read()['state'],'idle')
+        e.control(k,'resume','again')
+        e.control(k,'stop')
+        self.assertEqual(e.read()['state'],'paused')
+
+    def test_night_image_timeout(self):
+        l=c.Live()
+        cfg=dict(role='agy',image_gen=True)
+        for elapsed,idle,expected in [(601,301,None),(1199,599,None),(1200,1,'timeout'),(601,600,'timeout')]:
+            with patch.object(time,'monotonic',return_value=2000):
+                l.started_at=2000-elapsed
+                l.last_event_at=2000-idle
+                self.assertEqual(c.patrol.Monitor(l,cfg,False).due(),expected)
+        for other in (dict(cfg,role='codex'),dict(cfg,image_gen=False)):
+            self.assertEqual(c.patrol.Monitor(c.Live(),other,False).due(),None)
+            with patch.object(time,'monotonic',return_value=2000):
+                l.started_at=l.last_event_at=1700
+                self.assertEqual(c.patrol.Monitor(l,other,False).due(),'timeout')
+
+    def fail_turn(self,err):
+        e.change(lambda j:dict(j,retry_at=0))
+        with patch.object(c,'ask',side_effect=ValueError(err)): e.step()
+        return e.read()
+
+    def test_night_empty_and_backoff(self):
+        self.cli(continuous=True)
+        e.change(lambda j:dict(j,conversation='same'))
+        for i,delay in enumerate([30,60,120,300,300]):
+            j=self.fail_turn('agy: no output produced, check tool permission' if not i else '503 service unavailable')
+            self.assertEqual((j['state'],j['conversation']),('ready','same'))
+            self.assertAlmostEqual(j['retry_at']-time.time(),delay,delta=2)
+            if not i:
+                self.assertIn('无头 plan',e.request(j,True))
+                self.assertIn('read_file',j['review_reason'])
+            with patch.object(c,'ask') as ask: e.step(); ask.assert_not_called()
+        e.change(lambda j:dict(j,retry_at=0))
+        self.turn(ORDER)
+        self.assertNotIn('retry_count',e.read())
+        for code in '500 502 503 504 overloaded server_error eof stream socket ssl tls timeout econnreset connection network 无有效回复'.split()+['timed out','service unavailable','internal error','broken pipe']:
+            self.assertEqual(c.failure_kind(code),'temporary',code)
+
+    def test_night_rate_limit_and_quota(self):
+        k=self.cli(continuous=True)
+        for i,delay in enumerate([90,180,300,300,300]):
+            j=self.fail_turn('429 Too Many Requests' if i%2 else 'rate limit per minute')
+            self.assertEqual(j['state'],'ready')
+            self.assertAlmostEqual(j['retry_at']-time.time(),delay,delta=2)
+        self.assertEqual(self.fail_turn('429')['state'],'failed')
+        for msg in ['quota exhausted','insufficient_quota','out of credits','billing','unauthorized','not logged in']:
+            e.control(k,'resume')
+            self.assertEqual(self.fail_turn('429 '+msg+' timeout')['state'],'failed')
+
+    def test_night_cli_no_local_replay(self):
+        self.cli(continuous=True)
+        self.fake("""import sys
+print('503 server_error',file=sys.stderr)
+sys.exit(1)""")
+        e.change(lambda j:dict(j,conversation='old'))
+        with patch.object(c,'launch',wraps=c.launch) as launch: e.step()
+        j=e.read()
+        self.assertEqual((launch.call_count,j['state'],j['conversation'],j['retry_count']),(1,'ready','old',1))
+
+    def test_weekly_matching(self):
+        gem=dict(group='Gemini Models',minutes=10080,left=64)
+        claude=dict(group='Claude and GPT models',minutes=10080,left=1)
+        usage=dict(agy=[gem,claude,dict(gem,left=0,minutes=300)],
+                   codex=dict(windows=[dict(minutes=300,left=0)]))
+        with patch.object(e.catalog,'get',return_value=dict(usage=usage)) as get:
+            self.assertIsNone(quota_check({},0))
+            get.assert_not_called()
+            for mid in ('','gemini-high','orchestrator'):
+                self.assertIsNone(quota_check(dict(agy_model=mid),2))
+            self.assertEqual(quota_check(dict(agy_model='claude-4'),2)['left'],1)
+            usage['agy']=[claude]
+            self.assertIsNone(quota_check({},2))
+            usage['agy']=[dict(gem,left=2)]
+            self.assertEqual(quota_check({},2),dict(role='agy',pool='Gemini Models',left=2,threshold=2))
+            usage['agy']=[dict(gem,group='unknown',left=0)]
+            self.assertEqual(quota_check({},2)['left'],0)
+            usage['agy']=[]
+            for val in (None,False,'',float('nan'),-1,2.1):
+                usage['codex']['windows']=[dict(minutes=10080,left=val)]
+                self.assertIsNone(quota_check({},2))
+            usage['codex']['windows']=[dict(minutes=10080,left=1.5)]
+            self.assertEqual(quota_check({},2)['role'],'codex')
+        for err in (TimeoutError(),subprocess.TimeoutExpired('cli',9),OSError()):
+            with patch.object(e.catalog,'get',side_effect=err): self.assertIsNone(quota_check({},2))
+
+    def test_weekly_cache(self):
+        cat=e.catalog
+        with patch.object(cat,'CACHE',{}),patch.object(cat,'agy',return_value=[]),patch.object(cat,'codex',return_value={}) as cli:
+            self.assertIsNone(quota_check({},2))
+            self.assertIsNone(quota_check({},2))
+            self.assertEqual(cli.call_count,1)
+            cat.CACHE['checked']-=26
+            cli.return_value=dict(usage=dict(windows=[dict(minutes=10080,left=0)]))
+            self.assertEqual(quota_check({},2)['left'],0)
+            cat.invalidate()
+            cli.side_effect=TimeoutError()
+            self.assertIsNone(quota_check({},2))
+            self.assertEqual(cli.call_count,3)
+
+    def test_weekly_wrap_resume(self):
+        k=self.cli(continuous=True,never_complete=True,image_gen=True,first=False)
+        self.turn(ORDER)
+        self.quota.return_value=dict(role='agy',pool='Gemini Models',left=2,threshold=2)
+        with patch.object(e,'verified',side_effect=AssertionError):
+            call=self.turn('已存档 Work/file.blend，下一步复查表面。')
+        self.assertEqual(call.args[0],'agy')
+        self.assertTrue(call.args[1].startswith('【周限额保护'))
+        self.assertFalse(call.kwargs['settings']['image_gen'])
+        j=e.read()
+        self.assertTrue(j['room']['image_gen'])
+        self.assertEqual((j['state'],j['decision']),('idle','COMPLETE'))
+        self.assertNotIn('quota_wrap',j)
+        for path in ('dispatch/BOARD.md','summary.md'):
+            self.assertIn('Work/file.blend',(e.directory(j)/path).read_text('utf8'))
+        e.control(k,'configure',options=dict(quota_floor=0))
+        self.quota.return_value=None
+        e.control(k,'resume')
+        self.turn(ORDER)
+        self.assertEqual(e.read()['role'],'codex')
+
+    def test_weekly_failure_and_timeout(self):
+        k=self.cli(continuous=True,image_gen=True)
+        self.quota.return_value=dict(role='codex',pool='Codex',left=0,threshold=2)
+        for exc in (ValueError('quota exhausted'),c.patrol.Suspend('timeout',timeout=True)):
+            def fail(*args,**kw):
+                live=c.ACTIVE[kw['ticket']]['live']
+                live.feed(dict(event='step_update',step_update=dict(step_index=1,text_delta='半截记录')))
+                raise exc
+            with patch.object(c,'ask',side_effect=fail) as ask:
+                e.step()
+                e.step()
+                self.assertEqual(ask.call_count,1)
+            j=e.read()
+            self.assertEqual(j['state'],'idle')
+            self.assertNotIn('retry_at',j)
+            self.assertNotIn('quota_wrap',j)
+            for path in ('dispatch/BOARD.md','summary.md'):
+                text=(e.directory(j)/path).read_text('utf8')
+                for key in ('半截记录','宿主交接记录','0%'): self.assertIn(key,text)
+            e.control(k,'resume')
+
+    def test_weekly_save_once(self):
+        self.quota.side_effect=[None,None,dict(role='codex',pool='Codex',left=1,threshold=2)]
+        j=self.simulate_work('quota',continuous=True)
+        self.assertIn('quota_save',j)
+        self.assertEqual(j['role'],'codex')
+        self.assertEqual(j['turn_redirects'],0)
+        saved=self.turn('saved')
+        self.assertEqual(saved.kwargs['conversation'],'preserved')
+        self.assertIn('立即保存',saved.args[1])
+        self.assertIn('quota_wrap',e.read())
+        self.assertEqual(self.turn('final').args[0],'agy')
+        self.assertEqual(e.read()['state'],'idle')
+        self.assertEqual(self.quota.call_count,3)
+
+    def test_weekly_live(self):
+        key=self.cli(continuous=True)
+        self.assertEqual(e.read()['room']['quota_floor'],2)
+        for n in (50,0,2):
+            e.control(key,'reminder','focus',options=dict(quota_floor=n))
+            self.assertEqual(e.read()['room']['quota_floor'],n)
+        for n in (-1,51,True,3.5):
+            with self.assertRaises(ValueError): e.control(key,'reminder',options=dict(quota_floor=n))
+        self.assertEqual(e.read()['state'],'ready')
+
+    def test_weekly_swapped_normal(self):
+        self.cli(dispatcher='codex',continuous=False)
+        self.quota.return_value=dict(role='agy',pool='Gemini',left=1,threshold=2)
+        call=self.turn('总结交接\n[DISPATCH]')
+        self.assertEqual(call.args[0],'codex')
+        self.assertIn('本轮必须 COMPLETE',call.args[1])
+        self.assertEqual(e.read()['state'],'idle')

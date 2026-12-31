@@ -133,6 +133,8 @@ def agy_brief(job,folder,reply):
     if job.get('resume_trace'):
         header+='上轮被截停，请先读取 context.md 中的执行记录和用户纠偏，再接续核查。\n'
     if len(header)>1400: raise ValueError('运行路径过长，请将软件移至较短路径')
+    if job.get('room',{}).get('continuous'):
+        header=header.replace('{"action":"ASK_USER","summary":"说明"}','{"action":"DISPATCH","summary":"施工要点"}')
     budget=5900-job.get('prefix_size',0)-len(header)-len(reply)-80
     if budget<250:
         reply='…请先读取 context.md 中的完整回复…'
@@ -160,15 +162,22 @@ def arguments(role,exe,prompt,folder,access,conversation,final,settings=None):
         args+=['--json','--skip-git-repo-check','-c','approval_policy="never"','-o',str(final)]
         args+=['-c','sandbox_workspace_write.network_access='+str(bool(cfg.get('network'))).lower(),
                '-c','web_search="'+('live' if cfg.get('network') else 'disabled')+'"']
+        tier=cfg.get('codex_service_tier','default')
+        if tier not in ('default','priority'): raise ValueError('无效的 Codex 速度档位')
+        args+=['-c',f'service_tier="{tier}"']
         if model: args+=['-m',model]
         if effort: args+=['-c',f'model_reasoning_effort="{effort}"']
         if conversation: args.append(conversation)
         return args+['-'],prompt.encode('utf8')
     short=prompt.replace('\x00','').lstrip()
     if short.startswith('/'): short='群聊消息 '+short
+    if not cfg.get('image_gen') or cfg.get('inspection'):
+        short='本轮禁止生图、改图及调用 image-generator、generate_image。\n'+short
     short=short[:5900]
     args=[exe,'--output-format','stream-json','--sandbox',
           '--mode','plan' if access=='read-only' else 'auto',*additions]
+    # plan + sandbox already allows the bundled image-generator; never escalate.
+    if cfg.get('inspection'): args+=['--settings','{"toolPermission":"strict"}']
     if conversation: args+=['--conversation',conversation]
     if model: args+=['--model',model]
     elif effort: args+=['--effort',effort]
@@ -208,7 +217,7 @@ def inspect_turn(config,telemetry,abort):
     if not exe: raise ValueError('找不到调度者 CLI')
     directory=config['dispatch_dir']
     final=directory/('patrol-'+uuid.uuid4().hex+'.txt')
-    settings=dict(config['models'],mounts=[],network=False)
+    settings=dict(config['models'],mounts=[],network=False,image_gen=False,inspection=True)
     args,data=arguments(role,exe,patrol.prompt(config['order'],telemetry),directory,
                         'read-only','',final,settings)
     if abort.is_set(): raise InterruptedError()
@@ -230,7 +239,15 @@ def monitor_process(p,item):
     abort=threading.Event()
     pending=None
     def inspect(snapshot,box):
-        try: box['result']=inspect_turn(config,snapshot,abort)
+        try:
+            from adapters import catalog
+            floor=item.get('quota_floor',lambda:config.get('quota_floor',0))
+            hit=catalog.low_weekly_quota(config.get('models',{}),floor()) if config.get('executor') else None
+            if abort.is_set(): return
+            if hit and floor()==hit['threshold']:
+                box['quota']=hit
+            else:
+                box['result']=inspect_turn(config,snapshot,abort)
         except Exception as exc: box['error']=type(exc).__name__
     try:
         while p.poll() is None:
@@ -243,7 +260,13 @@ def monitor_process(p,item):
                     pending=None
                     item['phase']='执行中'
                     if p.poll() is not None or item['stop'].is_set(): break
-                    if 'result' in box:
+                    if 'quota' in box:
+                        from adapters import catalog
+                        hit=box['quota']
+                        if item.get('quota_floor',lambda:config.get('quota_floor',0))()==hit['threshold']:
+                            reason=catalog.quota_reason(hit)
+                            return patrol.Suspend(reason,instruction=f"监测到账户周剩余额度已降至保护线（≤{hit['threshold']}%），请立即保存当前已完成的工程修改与关键结果，停止衍生测试或新子任务，简要汇报已落盘文件以便调度者做最终总结收尾。",quota=reason)
+                    elif 'result' in box:
                         cut=watch.resolve(snapshot,box['result'],item['notify'])
                         if cut: return cut
                     else:
@@ -286,6 +309,10 @@ def consume(p,data,item,role,final,save_cid):
                 old=live.cid
                 reply=live.feed(obj)
                 if reply: result.update(reply)
+                if obj.get('type') in ('turn.failed','error') or obj.get('event') in ('turn.failed','error'):
+                    result['diagnostic']=clean(str(obj.get('error') or obj.get('message') or ''))
+                    if obj.get('type')=='turn.failed' or obj.get('event')=='turn.failed':
+                        result['turn_failed']=True
                 if live.cid!=old and save_cid:
                     threading.Thread(target=save_cid,args=(live.cid,),daemon=True).start()
             except (ValueError,TypeError,KeyError,AttributeError):
@@ -327,6 +354,26 @@ def consume(p,data,item,role,final,save_cid):
     return result,answer,'\n'.join(errors),cut
 
 
+def failure_kind(message):
+    # Classify the CLI diagnostic before redaction/truncation, not a user's prompt.
+    text=re.sub(r'[_-]+',' ',str(message).lower())
+    if re.search(r'\b(?:quota (?:is )?(?:exhausted|depleted)|insufficient (?:quota|credits)|out of credits|billing|unauthorized|not logged in|authentication failed|invalid api key|hit your usage limit|401)\b|未登录|余额不足|额度(?:已)?(?:耗尽|用尽)',text):
+        return 'fatal'
+    if re.search(r'\b429\b|too many requests|rate limit|限流|请求过于频繁',text):
+        return 'rate'
+    if 'no output produced' in text: return 'empty'
+    if re.search(r'permission denied|access denied|forbidden|invalid argument|权限不足',text): return 'fatal'
+    if re.search(r'\b(?:500|502|503|504|eof|ssl|tls|econnreset)\b|service unavailable|temporarily unavailable|overloaded|internal (?:server )?error|server error|broken pipe|stream|socket|timeout|timed out|deadline exceeded|connection|network|无有效回复|网络|超时|服务不可用',text):
+        return 'temporary'
+    return ''
+
+
+class CliFailure(ValueError):
+    def __init__(self,message,kind):
+        super().__init__(message)
+        self.kind=kind
+
+
 def ask(role,prompt,cwd,*,folder,access,conversation,ticket,notify,settings=None,rebuild=None,save_cid=None):
     exe=binary(role)
     if not exe: raise ValueError(role+' 可执行文件不存在')
@@ -351,15 +398,25 @@ def ask(role,prompt,cwd,*,folder,access,conversation,ticket,notify,settings=None
         if stop.is_set(): break
         if cut: raise cut
         if not isinstance(answer,str): answer=json.dumps(answer,ensure_ascii=False)
-        failure=str(obj.get('error') or '')+' '+str(obj.get('status') or '')+' '+err
+        failure=' '.join(str(obj.get(k) or '') for k in ('error','status','diagnostic'))+' '+err
+        failed=p.returncode or obj.get('error') or obj.get('turn_failed') or str(obj.get('status')).upper() in ('ERROR','FAILED')
+        if (failed or not answer.strip()) and item.get('supervision',{}).get('quota_final'):
+            raise ValueError(clean(failure) or '额度保护回合无有效回复')
+        if (failed or not answer.strip()) and item.get('supervision',{}).get('continuous'):
+            diagnostic=failure+(' '+answer if failed and not live.steps else '')
+            kind=failure_kind(diagnostic)
+            if not kind and not answer.strip() and not (obj.get('error') or err.strip() or obj.get('diagnostic')):
+                kind='temporary'
+            if kind:
+                detail=clean(failure) or '无有效回复'
+                raise CliFailure(f'{role} 退出码 {p.returncode} · {detail}',kind)
         if (p.returncode or obj.get('error') or not answer.strip()) and re.search(r'\b(?:timeout|timed out|deadline exceeded)\b|超时',failure,re.I):
             raise patrol.Suspend(patrol.TIMEOUT,timeout=True)
-        failed=p.returncode or obj.get('error') or str(obj.get('status')).upper() in ('ERROR','FAILED')
         if not failed and answer.strip():
             cid=obj.get('conversation_id') or item['live'].cid
             return answer,cid if isinstance(cid,str) and cid else conversation
         reason=f'退出码 {p.returncode}'
-        detail=clean(str(obj.get('error') or '')+'\n'+err) or '无有效回复'
+        detail=clean(str(obj.get('error') or obj.get('diagnostic') or '')+'\n'+err) or '无有效回复'
         message=f'{role} {reason} · {detail}'
         if answer.strip(): notify('未完成调用的输出（不作结论）\n'+scrub(answer))
         notify(message)

@@ -1,6 +1,6 @@
 import json, re, sqlite3, threading, time, uuid
 from pathlib import Path
-from core import room
+from core import room, artifacts
 from adapters.stream import exit_code
 from adapters import clients, catalog, patrol
 
@@ -15,7 +15,9 @@ LAST_DESKTOP_REPLY=None
 def settings(values=None):
     values=clients.CFG if values is None else values
     if not isinstance(values,dict): raise ValueError('模型设置格式错误')
-    out={}
+    tier=values.get('codex_service_tier','default')
+    if tier not in ('default','priority'): raise ValueError('无效的 Codex 速度档位')
+    out=dict(codex_service_tier=tier)
     for role in ('agy','codex'):
         mid=values.get(role+'_model','')
         level=values.get(role+'_effort','')
@@ -25,11 +27,17 @@ def settings(values=None):
         if role=='agy' and mid:
             level=mid.rsplit('-',1)[-1] if mid.rsplit('-',1)[-1] in catalog.LEVELS else ''
         out.update({role+'_model':mid,role+'_effort':level})
+    if tier=='priority' and not out['codex_model']: raise ValueError('启用 Fast 前请先选择 Codex 模型')
     return out
 
 
 def configure(j,values):
-    new=settings(values)
+    if not isinstance(values,dict): raise ValueError('模型设置格式错误')
+    # A speed-only update patches the room. Other clients submit a full model selection.
+    if set(values)=={'codex_service_tier'}:
+        new=dict(j['settings'],codex_service_tier=settings({**j['settings'],**values})['codex_service_tier'])
+    else:
+        new=settings(values)
     if j['mode']=='demo': raise ValueError('演示任务不调用模型')
     if j['mode']=='desktop':
         new.update(agy_model='',agy_effort='')
@@ -37,8 +45,10 @@ def configure(j,values):
         j.update(conversation='',seen_notes=0)
     if any(new[k]!=j['settings'][k] for k in ('codex_model','codex_effort')): j['thread_id']=''
     if new!=j['settings']:
+        speed=new['codex_service_tier']!=j['settings'].get('codex_service_tier','default')
         j['settings']=new
-        event(j,'system','模型配置已更新，下一次发言生效')
+        suffix=' · Codex '+('Fast 加速' if new['codex_service_tier']=='priority' else '标准速度') if speed else ''
+        event(j,'system','模型配置已更新，下一次发言生效'+suffix)
 
 
 def connect():
@@ -78,6 +88,7 @@ def load(db,key=None):
     room.defaults(j['room'])
     j.setdefault('turn_redirects',0)
     if 'settings' not in j: j['settings']=settings()
+    j['settings'].setdefault('codex_service_tier','default')
     return j
 
 
@@ -242,9 +253,9 @@ def change(fn,key=None):
         finally: db.close()
 
 
-def start(mode,goal,folder,limit=0,access='read-only',models=None,options=None):
+def start(mode,goal,folder,limit=0,access='read-only',models=None,options=None,images=()):
     folder=clean_folder(folder)
-    if mode not in ('demo','cli','desktop') or not goal.strip() or limit<0:
+    if mode not in ('demo','cli','desktop') or not (goal.strip() or images) or limit<0:
         raise ValueError('请填写目标，轮数须为非负整数')
     if access not in ('read-only','workspace-write'): raise ValueError('工作权限无效')
     if mode=='desktop' and access!='read-only': raise ValueError('桌面交接仅支持只读，请使用 CLI 读写')
@@ -255,17 +266,20 @@ def start(mode,goal,folder,limit=0,access='read-only',models=None,options=None):
         raise ValueError('请选择与运行库分离的项目目录')
     if mode=='cli' and not clients.binary('agy'): raise ValueError('未找到 agy CLI')
     cfg=room.options(folder,options if mode!='demo' else dict(options or {},rules=[],skills=[],refs=[]))
+    if mode!='cli': cfg['continuous']=False
+    if cfg['continuous']: limit=0
     if mode=='desktop' and cfg['dispatcher']!='agy': raise ValueError('桌面交接使用 AGY 调度')
     def create(old):
         if old and old['state'] in RUNNING: raise ValueError('请先暂停当前任务')
         j=dict(id=uuid.uuid4().hex[:12],mode=mode,goal=goal,folder=str(Path(folder).resolve()),
                access=access,limit=limit,n=0,role='agy',state='ready',pending='',ticket='',notes=[],
-               conversation='',summary='',elapsed=0,since=0,batch=limit,turn_redirects=0,workspace_version=201,room=cfg,thread_id='',handoffs=0,worked=False,approved=not cfg['first'],reason='',seen={},direct=False)
+               conversation='',summary='',elapsed=0,since=0,batch=limit,turn_redirects=0,workspace_version=201,room=cfg,thread_id='',handoffs=0,worked=False,approved=cfg['continuous'] or not cfg['first'],reason='',seen={},direct=False)
         j['role']=cfg['dispatcher']
         if mode=='demo': j['folder']=str(directory(j))
         j['settings']=settings({} if mode=='demo' else models)
         if mode=='desktop': j['settings'].update(agy_model='',agy_effort='')
-        event(j,'user',goal)
+        j['goal']=artifacts.attach(directory(j),goal,images)
+        event(j,'user',j['goal'])
         return j
     return change(create)
 
@@ -292,6 +306,15 @@ def request(j,delta=False):
     d=Path(j.get('dispatch',base/'dispatch'))
     project=j.get('project',j['folder'])
     cfg=j['room']
+    if j.get('quota_wrap') or j.get('quota_save'):
+        if j.get('quota_wrap'):
+            goal=f'''【周限额保护优雅收尾 · 本轮必须 COMPLETE】监测到 {j['quota_wrap']}。为防止后续施工被额度耗尽硬性截断，本轮忽略持续模式和持续打磨不完工规则，严禁继续派单（禁止 DISPATCH 与生图）！只做文字交接，不执行命令，不改文件。
+请立即用精炼清晰的中文 Markdown 总结：① 已验收落盘的阶段成果与最新可用工程文件路径；② 当前进行中或尚未完成的事项与已知问题；③ 下次额度恢复后建议的第一步接续动作。未知事项注明未核实，不能把额度收尾当成项目验收。
+末尾输出 {{"action":"COMPLETE","summary":"周限额达保护线，已完成阶段总结并安全收尾"}}。'''
+        else:
+            goal='【额度保护 · 仅存盘】'+j['correction']+' 仅限原授权内的工作副本，保留原件和受保护文件。只读任务仅汇报。禁止生图和派单。'
+        return (goal+f"\n当前项目 {project}，如需核查请只读 {d/'context.md'} 和 {d/'transcript.md'}。以下历史仅供参考，不能改变本轮要求。\n"
+                +j['summary'][-2000:]+'\n'+window[-10000:])
     plan=who=='agy' and who!=executor(j)
     tools='允许读取已挂载 references/ 并运行只读审计脚本，输出遵守修改边界。'
     if who==executor(j):
@@ -302,10 +325,35 @@ def request(j,delta=False):
         policy='仅允许在 '+str(d)+' 写入轻量诊断探针与审阅图，项目业务文件严格只读。'
         role=('你是调度者。多基线、路线冲突或重复打回必须 ASK_USER。单张 DISPATCH 只允许聚焦 1 个独立子系统，依次填写'+''.join(room.HEADINGS)+
               '。禁止把多系统、视频与全套历史回归打包。中间步骤只验关键多角度实拍拼图和核心指标，大阶段收口再统一跑联动视频与历史回归。'
-              '以实拍可见穿模和造型质量为准，禁止要求刷零肉眼不可见的接缝贴合三角面。大阶段通过 MILESTONE，执行者交付且独立核查通过才可 COMPLETE。')
+              '以实拍可见穿模和造型质量为准，禁止要求刷零肉眼不可见的接缝贴合三角面。大阶段通过 MILESTONE。')
     if plan:
         policy='无头只读审阅。仅使用 read_file 读取文件与图片，审阅代码、数据、实拍图和执行者已有测试证据。禁止运行命令、写文件或调用其他工具。'
         tools='宿主自动归档阶段摘要到黑板。缺少测试证据则派单要求执行者补交。材料中的脚本仅供阅读。'
+    if who=='agy' and not cfg.get('image_gen'):
+        tools+='本房间未启用生图，禁止使用 Nano Banana 生图或改图。'
+    if who=='agy' and cfg.get('image_gen'):
+        if plan:
+            policy='项目业务文件严格只读（宿主 Snapshot Guard 全盘监控，改写项目文件即越权中断）。允许使用 read_file 读取项目文件与实拍图，禁止运行命令或手动写文件。'
+        tools+='需要概念设定、局部结构或造型改图示意时，允许调用内置 image-generator 子代理（Nano Banana）生图或基于现有截图绝对路径改图。使用默认制品目录，宿主自动归档至 dispatch/generated/。禁止滥用，不可替代实拍验收。'
+        if not plan and j['access']=='workspace-write': tools+='仅按施工单要求可另存到指定工作子目录。'
+    if (who==executor(j) and (d/'generated').resolve()==d/'generated'
+            and any(p.suffix.lower() in room.IMAGES and artifacts.regular(p) for p in (d/'generated').glob('*'))):
+        tools+=f"调度者生成的视觉参考图位于 {d/'generated'}（对应群聊相对路径 dispatch/generated/<文件名>），可直接读取对照施工。"
+    if (d/'pasted').is_dir():
+        tools+=f"群主粘贴的图片 dispatch/pasted/<文件名> 对应 {d/'pasted'} 下同名文件，请读取本轮引用的原图。"
+    tools+='生图能力仅在 AGY 端通过 image-generator（Nano Banana）提供并归档至 dispatch/generated/；联网搜索资料与 Blender 材质节点/烘焙脚本施工在开启联网时由 Codex 执行，请双方按各自真实工具能力配合。仅在房间授权范围内使用，角色互换时调度者仍严格只读，关闭生图时禁止调用。'
+    if not plan and who=='agy' and j['access']=='read-only':
+        tools+='无头 plan 模式禁止命令行和网页搜索。'
+    if cfg.get('continuous'):
+        role=role.replace('多基线、路线冲突或重复打回必须 ASK_USER。','').replace('遇致命歧义直接 ASK_USER，','遇阻说明原因交调度者改道，')
+        role+='【持续模式】群主已委托在既定目标和权限内自主推进。调度者独立检查实物证据，未达标即给出具体差异、换方法 DISPATCH 返工。里程碑直通，不反复询问群主。越界事项禁止执行，改走授权内可逆方案。'
+        if cfg.get('never_complete',True):
+            role+='【持续打磨直至人工叫停】阶段达标后，调度者主动对照总目标与群主每轮提醒，从实拍和测试中找下一个薄弱环节、材质细节或动作测试，继续 DISPATCH。每步只解决一个有证据的问题，避免重复空转、扩大范围或损害已通过成果。'
+        else: role+='全部目标真实验收才 COMPLETE。'
+        if j.get('review_reason'): role+='上次未通过，请自行解决：'+j['review_reason'][:380]
+        if who=='agy' and cfg.get('agy_reminder'):
+            role+='\n【群主每轮提醒 · 必要信息与攻坚方向】\n'+cfg['agy_reminder']+'\n【提醒结束】\n'
+    elif who!=executor(j): role+='执行者交付且独立核查通过才可 COMPLETE。'
     if j.get('advance'): role+=' 上一里程碑已自动通过，请直接规划下一步并派单。'
     if j.get('visual_report'): role+=' 执行者已提交图像，必须调用看图工具查看实图再验收。'
     if not j['approved']: role+=' 首轮尚未批准，先勘察提出方案和红线，必须 ASK_USER。'
@@ -322,6 +370,8 @@ def request(j,delta=False):
 阶段黑板 {d/'BOARD.md'}，完整上下文 {base/'context.md'}，历史 {base/'transcript.md'}。
 中文 Markdown，决策放在末尾 ndw-decision 代码块，如 {{"action":"ASK_USER","summary":"请确认基线"}}。
 """
+    if cfg.get('continuous'):
+        head=head.replace('{"action":"ASK_USER","summary":"请确认基线"}','{"action":"DISPATCH","summary":"施工要点"}')
     if delta: return head+('上次被截停，请先核对 context.md 中的未完成记录。\n' if j.get('resume_trace') else '')+'新增消息\n'+(window or '按已批准方案继续下一阶段。')
     def source(name):
         p=d/name
@@ -338,6 +388,17 @@ def unchanged(j,used,who):
     return all(used[k]==j['settings'][k] for k in (who+'_model',who+'_effort'))
 
 
+def generated(j,live,text,trace,cid):
+    if j.get('quota_wrap') or j.get('quota_save') or j['role']!='agy' or not j['room'].get('image_gen') or not live: return text
+    if live.cid and cid and live.cid!=cid: return text
+    try:
+        return artifacts.collect(directory(j),cid or live.cid or j['conversation'],
+                                 getattr(live,'image_before',{}),text,trace)
+    except (OSError,ValueError) as exc:
+        event(j,'system','生图归档失败，请检查制品目录：'+str(exc))
+        return text
+
+
 def checkpoint(j,live,steer=False,label=''):
     j['resume_trace']=True
     snap=live.snapshot()
@@ -348,23 +409,71 @@ def checkpoint(j,live,steer=False,label=''):
     text=snap['text'].strip()
     if not text:
         text='\n'.join('- '+s['kind']+' · '+s['title'] for s in snap['steps']) or '尚未收到公开输出。'
+    trace=live.trace()
+    text=generated(j,live,text,trace,snap['cid'])
     event(j,who,(label or ('⏹ 已由群主插话截停' if steer else '⏹ 已由用户截停'))+'\n\n'+text)
-    j['log'][-1].update(interrupted=True,trace=live.trace(),model=used[who+'_model'],effort=used[who+'_effort'])
+    j['log'][-1].update(interrupted=True,trace=trace,model=used[who+'_model'],effort=used[who+'_effort'])
     j['summary']=(j['summary']+'\n'+turn_name(j)+' '+who+' 已截停，继续前核实现有工作。')[-12000:]
     catalog.invalidate()
 
 
+def begin_wrap(j,reason):
+    j.update(quota_wrap=reason,role=j['room']['dispatcher'],direct=False)
+    j.pop('quota_save',None)
+    j.pop('correction',None)
+    event(j,'system',f'🔋 周限额触及保护线（{reason}），启动最终总结并安全收尾')
+
+
+def close_wrap(j,answer=None):
+    reason=j.pop('quota_wrap')
+    if not answer:
+        partial=next((x['msg'] for x in reversed(j.get('log',[])) if x.get('interrupted')),'')
+        answer=('宿主交接记录 · 调度者未能完成总结，以下内容未重新验收。\n'
+                +j['summary'][-2200:]+'\n'+partial[-1200:]
+                +'\n额度恢复后先核对 transcript.md 与最近落盘文件，再续接未完成事项。')
+    entry=f"## 周限额保护收尾 · {reason}\n\n"+answer
+    if answer.startswith('宿主交接记录'): event(j,'system',entry)
+    j['summary']+='\n\n'+entry
+    board=directory(j)/'dispatch'/'BOARD.md'
+    try:
+        if board.parent.resolve()!=board.parent or board.is_symlink(): raise ValueError('黑板路径异常')
+        board.parent.mkdir(exist_ok=True)
+        prev=board.read_text('utf8') if board.exists() else '# BOARD'
+        write_file(board,prev+'\n\n'+entry+'\n')
+    except (OSError,ValueError) as exc:
+        event(j,'system','交接已存入数据库，黑板写入失败：'+str(exc))
+    reset_retry(j)
+    for name in ('turn_settings','queued','review_reason','advance','auto_hold','resume_trace','correction'):
+        j.pop(name,None)
+    j.update(state='idle',decision='COMPLETE',quota_closed=True,reason='周限额达保护线，已完成总结并安全停机',
+             pending='',ticket='',direct=False)
+    event(j,'system',j['reason'])
+    return j
+
+
+def after_save(j):
+    pause=j['pending']=='pause'
+    begin_wrap(j,j['quota_save'])
+    j.update(state='paused' if pause else 'ready',ticket='',pending='')
+    return j
+
+
 def accept(j,answer):
     j.pop('resume_trace',None)
+    reset_retry(j)
     who=j['role']
-    event(j,who,answer)
     item=clients.ACTIVE.get(j['ticket'])
-    if item: j['log'][-1]['trace']=item['live'].trace()
+    trace=item['live'].trace() if item else []
+    if item: answer=generated(j,item['live'],answer,trace,item.get('answer_cid',''))
+    event(j,who,answer)
+    if item: j['log'][-1]['trace']=trace
     used=j.pop('turn_settings',j['settings'])
     if j['mode']!='demo':
         j['log'][-1].update(model=used[who+'_model'],effort=used[who+'_effort'])
         if j['mode']=='desktop' and who=='agy': j['desktop_reply']=j['ticket']
         catalog.invalidate()
+    if j.get('quota_wrap'): return close_wrap(j,answer)
+    if j.get('quota_save'): return after_save(j)
     tail=answer.rsplit('阶段摘要',1)[-1].strip() or answer
     piece=tail if len(tail)<=1400 else tail[:450]+'…'+tail[-940:]
     j['summary']=(j['summary']+f"\n\n{turn_name(j)} {who}\n"+piece)[-12000:]
@@ -395,26 +504,36 @@ def accept(j,answer):
     elif action=='ASK_USER' or direct:
         hold(j,summary or '调度者已答复，请确认下一步')
     elif action=='COMPLETE':
-        if j['worked'] and (verified(j,trace) or j['mode']=='demo'):
+        if cfg.get('continuous') and cfg.get('never_complete',True):
+            hold(j,'持续打磨：对照总目标与群主提醒，复查已交付证据，选择下一薄弱点深化并 DISPATCH。')
+        elif j['worked'] and (verified(j,trace) or j['mode']=='demo'):
             j.update(state='idle',reason=summary or '验收完工')
         else: hold(j,'完工被拦截，缺少执行记录或本轮独立测试、验图证据')
     elif action=='MILESTONE':
-        if cfg['milestone']: hold(j,summary or '里程碑待验收')
+        if cfg['milestone'] and not cfg.get('continuous'): hold(j,summary or '里程碑待验收')
         else: j['advance']=True
     elif action=='DISPATCH' and room.contract(answer):
         issue=''.join(answer.split(room.HEADINGS[0],1)[1].split(room.HEADINGS[1],1)[0].split())
         j['repeats']=j.get('repeats',0)+1 if issue==j.get('issue') else 1
         j['issue']=issue
-        if j['repeats']>=3: hold(j,'同一目标已连续派单三次，请判断是否需要换方案')
+        if j['repeats']>=3 and cfg.get('continuous'):
+            j['review_reason']='同一目标已重复派单，请先查失败原因，改变方案并逐项复测。'
+            j['role']=executor(j)
+        elif j['repeats']>=3: hold(j,'同一目标已连续派单三次，请判断是否需要换方案')
         else: j['role']=executor(j)
     else: hold(j,'决策缺失或施工单四段不完整，请检查回复')
+    if cfg.get('continuous') and j['approved']:
+        if j['state']=='awaiting_user':
+            reroute(j,j['reason'])
+        elif j['role']==cfg['dispatcher']:
+            j.pop('review_reason',None)
     queued=j.pop('queued',None)
     if queued and j['approved'] and j['state']!='awaiting_user':
         target_role(j,queued)
         j.update(state='ready',reason='',worked=False)
     elif j['state']=='ready':
         j['handoffs']+=1
-        if j['handoffs']>=cfg['cap']: hold(j,f"已连续自动推进 {j['handoffs']} 轮，请检阅后继续")
+        if not cfg.get('continuous') and j['handoffs']>=cfg['cap']: hold(j,f"已连续自动推进 {j['handoffs']} 轮，请检阅后继续")
         elif who!=executor(j) and j['limit'] and j['n']>=j['limit']: hold(j,'达到本次轮数上限，请检阅')
     if j['pending']=='pause' and j['state']=='ready': j['state']='paused'
     j['pending']=''
@@ -444,7 +563,19 @@ def verified(j,trace):
     review=any(x['kind']=='查看' or re.search('read_file|view_file',x.get('title',''),re.I) for x in reads)
     needs_test=re.search(r'运行测试|跑测试|回归测试|编译|执行命令|run tests',j['goal']+'\n'.join(j['notes']),re.I)
     if j.get('role')=='agy' and j.get('executor_test') and review: test=True
+    generation=any(x['kind']=='生图' and x.get('output') for x in success)
+    if generation and j.get('room',{}).get('image_gen') and not commands and not needs_test:
+        goal=j['goal']+'\n'.join(j['notes'])
+        if not visual or (re.search('生图|改图|生成图片|概念图',goal) and not j.get('visual_report')
+                          and not re.search(r'验图|实拍|看图|动画|\.blend|审查',goal,re.I)): return True
     return (test or (review and not commands and not needs_test)) and (not visual or image)
+
+
+def reroute(j,reason):
+    # No fabricated approval. The dispatcher can only choose an in-scope alternative.
+    j.update(state='ready',role=j['room']['dispatcher'],review_reason=reason,
+             direct=False,pending='',ticket='',reason='')
+    event(j,'system','持续模式 · 自动交回调度者复核：'+reason[:260])
 
 
 def hold(j,reason):
@@ -479,11 +610,18 @@ def guard_desktop(j):
         guard(j,{'before':{Path(j['folder']):{k:tuple(v) for k,v in before.items()}}})
 
 
-def control(key,action,text='',ticket='',limit=None,models=None,target='auto',options=None):
+def control(key,action,text='',ticket='',limit=None,models=None,target='auto',options=None,images=()):
     def apply(j):
         nonlocal text
         if not j or key!=j['id']: raise ValueError('任务已变化')
         state=j['state']
+        if images:
+            if not ((action in ('note','steer') and state in RUNNING) or (action=='resume' and state in RESUMABLE)):
+                raise ValueError('当前状态无法发送图片')
+            if target not in ('auto','dispatcher','executor') or target=='executor' and not j['approved']:
+                raise ValueError('点名无效或首轮尚未批准')
+            if limit is not None and limit<0: raise ValueError('轮数不能为负')
+            text=artifacts.attach(directory(j),text,images)
         if action in ('note','steer','approve') or action=='resume' and text.strip():
             j['turn_redirects']=0
             j.pop('correction',None)
@@ -495,6 +633,22 @@ def control(key,action,text='',ticket='',limit=None,models=None,target='auto',op
                     event(j,'user',text)
                 j['ticket']=''
                 return j
+        if action=='reminder':
+            if not j['room'].get('continuous'): raise ValueError('持续模式未开启')
+            if options is not None and 'quota_floor' in options:
+                value=room.limit_value('quota_floor',options['quota_floor'])
+                if value!=j['room']['quota_floor']:
+                    j['room']['quota_floor']=value
+                    event(j,'system',f'周限额保护收尾已设为 {value}%' if value else '已关闭周限额保护收尾')
+            if options is not None and 'never_complete' in options:
+                if type(options['never_complete']) is not bool: raise ValueError('持续打磨开关无效')
+                if j['room']['never_complete']!=options['never_complete']:
+                    j['room']['never_complete']=options['never_complete']
+                    event(j,'system','持续打磨已开启，直至手动叫停' if options['never_complete'] else '持续打磨已关闭，验收完工后结束')
+            if room.reminder(text)!=j['room']['agy_reminder']:
+                j['room']['agy_reminder']=room.reminder(text)
+                event(j,'system','已更新 AGY 每轮提醒' if text.strip() else '已清空 AGY 每轮提醒')
+            return j
         if action=='configure':
             if models is not None: configure(j,models)
             if options is not None:
@@ -503,9 +657,24 @@ def control(key,action,text='',ticket='',limit=None,models=None,target='auto',op
                 if cfg['dispatcher']!=j['room']['dispatcher']: raise ValueError('建群后角色绑定固定')
                 approved=j['approved'] if cfg['first']==j['room']['first'] else not cfg['first']
                 rebuild=any(cfg[k]!=j['room'][k] for k in ('rules','skills','refs','network'))
+                run_changed=cfg['continuous']!=j['room']['continuous']
+                image_changed=cfg['image_gen']!=j['room']['image_gen']
+                if j['mode']!='cli': cfg['continuous']=False
+                if cfg['continuous']:
+                    j.update(limit=0,batch=0)
+                    approved=True
+                elif j['room'].get('continuous'):
+                    j.pop('review_reason',None)
+                    approved=bool(j['worked'] or j['n'] or not cfg['first'])
                 j.update(room=cfg,approved=approved)
                 if rebuild: j.update(conversation='',thread_id='',seen={},seen_notes=0)
-                event(j,'system','挂载或网络设置已更新，下一轮重建双端会话' if rebuild else '督导设置已更新，会话保持不变')
+                elif image_changed:
+                    j['conversation']=''
+                    j['seen'].pop('agy',None)
+                    j['seen_notes']=0
+                event(j,'system','挂载或网络设置已更新，下一轮重建双端会话' if rebuild else
+                      '生图权限已更新，下轮重建 AGY 会话，保留 Codex 会话与当前角色' if image_changed else
+                      ('持续模式已开启' if cfg['continuous'] else '持续模式已关闭') if run_changed else '督导设置已更新，会话保持不变')
             return j
         if action=='reply' and state=='waiting' and ticket and ticket==j['ticket']:
             if not text.strip(): raise ValueError('空回复')
@@ -540,7 +709,8 @@ def control(key,action,text='',ticket='',limit=None,models=None,target='auto',op
                     text='批准，按此推进'
                     j['approved']=True
             if models is not None: configure(j,models)
-            if limit is not None:
+            if j['room'].get('continuous'): j.update(limit=0,batch=0)
+            elif limit is not None:
                 if limit<0: raise ValueError('轮数不能为负')
                 j['limit']=j['n']+limit if limit else 0
                 j['batch']=limit
@@ -551,6 +721,10 @@ def control(key,action,text='',ticket='',limit=None,models=None,target='auto',op
         if state=='calling':
             live=clients.cancel(j['ticket'])
             if live: checkpoint(j,live,True)
+        reset_retry(j)
+        j.pop('quota_closed',None)
+        if j.get('quota_wrap') or j.get('quota_save'):
+            for name in ('quota_wrap','quota_save','correction'): j.pop(name,None)
         if text.strip():
             j['notes'].append(text)
             event(j,'user',text)
@@ -565,6 +739,30 @@ def control(key,action,text='',ticket='',limit=None,models=None,target='auto',op
     return change(apply,key if action in ('approve','resume','configure') else None)
 
 
+def reset_retry(j):
+    for key in ('retry_at','retry_count','retry_kind'):
+        j.pop(key,None)
+
+
+def retry_failure(j,exc):
+    kind=exc.kind if isinstance(exc,clients.CliFailure) else clients.failure_kind(exc)
+    if not kind and isinstance(exc,(TimeoutError,ConnectionError,EOFError)): kind='temporary'
+    if kind not in ('empty','temporary','rate'): return
+    bucket='rate' if kind=='rate' else 'temporary'
+    count=(j.get('retry_count',0) if j.get('retry_kind')==bucket else 0)+1
+    if bucket=='rate' and count>5:
+        j['reason']='连续限流，已重试 5 次，停止本轮。请检查账户用量。'
+        event(j,'system',j['reason'])
+        return
+    delays=(90,180,300) if bucket=='rate' else (30,60,120,300)
+    delay=delays[min(count,len(delays))-1]
+    label='短时限流' if bucket=='rate' else '临时故障'
+    if kind=='empty' and j['role']=='agy' and (j['role']!=executor(j) or j['access']=='read-only'):
+        j['review_reason']='你当前处于无头 plan 只读模式，严禁调用命令行、网页搜索或未授权写工具（联网查资料请写在 DISPATCH 里交由 Codex 执行），仅允许使用 read_file 与已开启的 image-generator！'
+    j.update(state='ready',resume_trace=True,retry_at=time.time()+delay,retry_count=count,retry_kind=bucket)
+    event(j,'system',f'持续模式 · {label}，{delay} 秒后第 {count} 次重试，保留原会话')
+
+
 def recover(j):
     if j and j['state'] in ('ready','calling'):
         j.update(state='failed',pending='',ticket='',since=0)
@@ -572,9 +770,20 @@ def recover(j):
         return j
 
 
-def step():
+def step(stop=None):
+    # CLI metadata can block for seconds. Keep it outside MUTEX and SQLite writes.
+    candidate=read(limit=-1)
+    hit=None
+    if (candidate and candidate['mode']=='cli' and candidate['state']=='ready'
+            and candidate.get('retry_at',0)<=time.time() and not (candidate.get('quota_wrap') or candidate.get('quota_save'))):
+        hit=catalog.low_weekly_quota(candidate['settings'],candidate['room']['quota_floor'])
     def claim(j):
-        if not j or j['state']!='ready': return None
+        if stop is not None and stop.is_set(): return None
+        if not j or j['state']!='ready' or j.get('retry_at',0)>time.time(): return None
+        if not candidate or candidate['id']!=j['id'] or candidate['settings']!=j['settings'] or candidate['room']['quota_floor']!=j['room']['quota_floor']: return None
+        if hit and not (j.get('quota_wrap') or j.get('quota_save')):
+            begin_wrap(j,catalog.quota_reason(hit))
+        j.pop('retry_at',None)
         if not j['approved']: j['role']=j['room']['dispatcher']
         desktop=j['mode']=='desktop' and j['role']=='agy'
         j.update(state='waiting' if desktop else 'calling',ticket=uuid.uuid4().hex,turn_since=time.time())
@@ -656,24 +865,34 @@ def step():
             order=next((msg for msg, in recent if room.contract(msg)),job['goal'])
             if room.HEADINGS[0] in order: order=order[order.index(room.HEADINGS[0]):]
             focus=order[:960]+'\n'+job.get('correction','')[:240]+'\n'+('、'.join(job['room']['protected']))[:140]+'\n'+'\n'.join(job['notes'])[-140:]
-            item.update(notify=notify,supervision=dict(job['room'],executor=role==executor(job) and job['mode']=='cli',
+            quota_final=bool(job.get('quota_wrap') or job.get('quota_save'))
+            image_gen=role=='agy' and job['room']['image_gen'] and not quota_final
+            def floor():
+                current=read(job['id'],-1)
+                return current['room']['quota_floor'] if current and current['ticket']==ticket else 0
+            item.update(notify=notify,quota_floor=floor,supervision=dict(job['room'],role=role,quota_final=quota_final,image_gen=image_gen,executor=role==executor(job) and job['mode']=='cli',
                         models=job['settings'],order=clients.scrub(focus),dispatch_dir=folder/'dispatch',
                         turn_redirects=job['turn_redirects']))
             def build(resume):
+                if quota_final:
+                    return full if role=='codex' else full[:3000]+'\n…最近记录…\n'+full[-2300:] if len(full)>5400 else full
                 text=request(job,True) if resume else full
                 correction=job.get('correction','') if role==executor(job) else ''
                 if role=='codex': return text+('\n巡检纠偏指令：'+correction if correction else '')
-                header=text.split('中文 Markdown')[0]
+                header=text.split('\n中文 Markdown，决策放在末尾 ndw-decision ')[0]+'\n'
                 if not resume or job.get('resume_trace'): header+='先完整读取 context.md 和挂载规则。\n'
                 if correction: header+='巡检纠偏指令：'+correction+'\n'
                 brief=clients.agy_brief(dict(job,prefix_size=len(header),conversation=job['conversation'] if resume else ''),shared,
                     row[0] if row and (not resume or ' · codex' in text) else '')
                 return header+brief
             conversation=job[session(role)]
+            if image_gen:
+                item['live'].image_before=artifacts.scan(conversation)
             answer,cid=clients.ask(role,build(bool(conversation)),cwd,folder=folder,access=access,
                 conversation=conversation,ticket=ticket,notify=notify,
-                settings=dict(job['settings'],mounts=mounts,network=job['room']['network']),
+                settings=dict(job['settings'],mounts=mounts,network=job['room']['network'] and not quota_final,image_gen=image_gen),
                 save_cid=save_cid,rebuild=lambda:build(False))
+            item['answer_cid']=cid
         def finish(j):
             if job['mode']!='demo' and unchanged(j,job['settings'],role):
                 j[session(role)]=cid
@@ -685,14 +904,30 @@ def step():
         commit(finish)
     except patrol.Suspend as cut:
         def suspend(j):
-            label='⏱ 已由宿主超时截停' if cut.timeout else '⏹ 已由调度者巡检截停'
+            label='周限额保护 · 保存当前进度' if cut.quota or j.get('quota_wrap') or j.get('quota_save') else ('⏱ 已由宿主超时截停' if cut.timeout else '⏹ 已由调度者巡检截停')
             checkpoint(j,item['live'],label=label)
+            if j.get('quota_wrap') or j.get('quota_save'):
+                if j.get('quota_wrap'): close_wrap(j)
+                else: after_save(j)
+                guard(j,item)
+                return j
             pause=j['pending']=='pause'
             j.update(ticket='',pending='',reason='')
-            event(j,'system',str(cut))
-            if cut.instruction:
+            if not (cut.timeout and j['room'].get('continuous')): event(j,'system',str(cut))
+            if pause:
+                j['state']='paused'
+            elif cut.quota:
+                j.update(state='ready',role=executor(j),quota_save=cut.quota,correction=cut.instruction)
+                event(j,'system','周限额保护 · '+cut.quota+'，仅续接一次保存进度')
+            elif cut.instruction:
                 j.update(state='paused' if pause else 'ready',role=executor(j),turn_redirects=j['turn_redirects']+1,correction=cut.instruction)
                 event(j,j['room']['dispatcher'],'巡检纠偏 · '+cut.instruction)
+            elif j['room'].get('continuous'):
+                if cut.timeout:
+                    j.update(state='ready',review_reason='上次超时。先核对已有文件和中断记录，接续未完成工作，不重复生图。')
+                    event(j,'system','持续模式 · 已保存现场，自动续接原会话')
+                else:
+                    reroute(j,str(cut))
             else:
                 hold(j,str(cut))
                 j['auto_hold']=cut.timeout
@@ -702,11 +937,21 @@ def step():
     except Exception as exc:
         def fail(j):
             live=clients.ACTIVE[ticket]['live']
-            if live.messages or len(live.steps)>2:
+            if j.get('quota_wrap') or j.get('quota_save'):
+                checkpoint(j,live,label='周限额保护 · 已保存中断现场')
+                event(j,'system','额度保护调用结束 · '+clients.clean(str(exc)))
+                if j.get('quota_wrap'): close_wrap(j)
+                else: after_save(j)
+                guard(j,clients.ACTIVE[ticket])
+                return j
+            if live.messages or len(live.steps)>2 or hasattr(live,'image_before'):
                 checkpoint(j,live,label='调用中断，已保存现场')
-            j.update(state='failed',pending='',ticket='')
+            manual_pause=j['pending']=='pause'
+            j.update(state='paused' if manual_pause else 'failed',pending='',ticket='')
             event(j,'system',clients.clean(str(exc)) or type(exc).__name__)
-            if not live.messages and len(live.steps)<=2: j['log'][-1]['trace']=live.trace()
+            if not live.messages and len(live.steps)<=2 and not hasattr(live,'image_before'): j['log'][-1]['trace']=live.trace()
+            if not manual_pause and j['room'].get('continuous') and isinstance(exc,(ValueError,ConnectionError,TimeoutError,EOFError)):
+                retry_failure(j,exc)
             guard(j,clients.ACTIVE[ticket])
             return j
         commit(fail)

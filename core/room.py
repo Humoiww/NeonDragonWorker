@@ -78,10 +78,20 @@ def discover(folder):
 
 
 LIMITS={'patrol_mins':(20,2,120),'patrol_steps':(100,20,1000),'patrol_idle':(5,1,60),
-        'patrol_redirects':(2,0,5),'patrol_rounds':(3,1,10)}
+        'patrol_redirects':(2,0,5),'patrol_rounds':(3,1,10),'quota_floor':(2,0,50)}
+
+
+def limit_value(name,value):
+    _,low,high=LIMITS[name]
+    if type(value) is not int or not low<=value<=high: raise ValueError(f'{name} 须为 {low}–{high} 的整数')
+    return value
 
 
 def defaults(cfg):
+    cfg.setdefault('continuous',False)
+    cfg.setdefault('never_complete',True)
+    cfg.setdefault('agy_reminder','')
+    cfg.setdefault('image_gen',False)
     cfg.setdefault('patrol',True)
     cfg.setdefault('protected',[])
     for name,(value,_,_) in LIMITS.items(): cfg.setdefault(name,value)
@@ -99,6 +109,12 @@ def protected_path(folder,name):
     return path
 
 
+def reminder(value):
+    if not isinstance(value,str) or len(value)>1500 or '\x00' in value:
+        raise ValueError('每轮提醒限 1500 字')
+    return value.strip()
+
+
 def options(folder,values=None):
     v=values or {}
     d=v.get('dispatcher','agy')
@@ -107,12 +123,17 @@ def options(folder,values=None):
     out=dict(dispatcher=d,cap=cap,first=v.get('first',True) is True,
              milestone=v.get('milestone',True) is True,network=v.get('network') is True)
     defaults(out)
+    if type(v.get('continuous',True)) is not bool: raise ValueError('持续模式开关无效')
+    out['continuous']=v.get('continuous',True)
+    if type(v.get('never_complete',True)) is not bool: raise ValueError('持续打磨开关无效')
+    out['never_complete']=v.get('never_complete',True)
+    out['agy_reminder']=reminder(v.get('agy_reminder',''))
+    if type(v.get('image_gen',False)) is not bool: raise ValueError('生图开关无效')
+    out['image_gen']=v.get('image_gen',False)
     if not isinstance(v.get('patrol',True),bool): raise ValueError('巡检开关无效')
     out['patrol']=v.get('patrol',True)
     for name,(default,low,high) in LIMITS.items():
-        value=v.get(name,default)
-        if type(value) is not int or not low<=value<=high: raise ValueError(f'{name} 须为 {low}–{high} 的整数')
-        out[name]=value
+        out[name]=limit_value(name,v.get(name,default))
     paths=v.get('protected',[])
     if not isinstance(paths,list): raise ValueError('保护路径格式错误')
     for name in paths:
@@ -282,7 +303,7 @@ def media(j,base,value):
         raise ValueError('路径不合法')
     project=Path(j['folder'])
     if not project.is_absolute(): raise ValueError()
-    roots=[base] if j['mode']=='demo' else [project,base]
+    roots=[base] if j['mode']=='demo' or value.removeprefix('./').startswith(('dispatch/generated/','dispatch/pasted/')) else [project,base]
     for root in roots:
         if root.resolve()!=root: continue
         p=(root/value).resolve()

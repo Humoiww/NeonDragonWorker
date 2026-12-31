@@ -7,10 +7,11 @@ TIMEOUT='⏱ 本轮达到时长/静默阈值，已自动无损保存会话与进
 
 
 class Suspend(Exception):
-    def __init__(self,reason,instruction='',timeout=False):
+    def __init__(self,reason,instruction='',timeout=False,quota=None):
         super().__init__(reason)
         self.instruction=instruction
         self.timeout=timeout
+        self.quota=quota
 
 
 def prompt(order,telemetry):
@@ -53,8 +54,11 @@ class Monitor:
             idle=now-self.live.last_event_at
             steps=len(self.live.steps)
         c=self.cfg
+        if c.get('quota_final'):
+            return 'timeout' if elapsed>=180 or idle>=90 else None
         if not self.executor:
-            return 'timeout' if elapsed>=600 or idle>=300 else None
+            image_turn=c.get('image_gen') and c.get('role',c.get('dispatcher'))=='agy'
+            return 'timeout' if elapsed>=(1200 if image_turn else 600) or idle>=(600 if image_turn else 300) else None
         if not c['patrol']:
             return 'timeout' if elapsed>=60*c['patrol_mins'] or idle>=120*c['patrol_idle'] else None
         if idle>=60*max(15,3*c['patrol_idle']): return 'timeout'

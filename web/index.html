@@ -21,12 +21,13 @@
   <div id="health"><button id="agy" class="quota"></button><button id="codex" class="quota"></button><button class="icon" id="refresh" aria-label="刷新登录与额度" title="刷新登录、额度和模型">↻</button></div></header>
   <div id="create" hidden>
    <form id="setup">
-    <div class="eyebrow">NEON DRAGON &nbsp; / &nbsp; GROUP CHAT &nbsp; / &nbsp; 2.0.2</div>
+    <div class="eyebrow">NEON DRAGON &nbsp; / &nbsp; GROUP CHAT &nbsp; / &nbsp; 2.0.3</div>
     <h1 id="intro">新建工程群聊</h1>
     <p class="muted">你把握方向，调度者勘察和验收，执行者按单施工。</p>
     <div class="sheet"><div class="setupColumn">
      <div class="row"><label for="goal">任务目标</label><button id="example" type="button" class="link">填入示例任务</button></div>
-     <textarea id="goal" required rows="4" maxlength="12000" placeholder="想让两个模型一起解决什么问题？描述目标、工作范围和验收方式。"></textarea>
+     <textarea id="goal" required rows="4" maxlength="12000" placeholder="想让两个模型一起解决什么问题？描述目标，也可以用 Ctrl+V 粘贴参考图。"></textarea>
+     <div id="goalImages" class="pasteTray" hidden></div>
      <div id="paths"><label for="folder">项目目录</label>
       <div class="row"><input id="folder" placeholder="粘贴本机项目目录的完整路径" autocomplete="off"><button type="button" id="pick">浏览选择目录</button></div>
       <div id="validation" aria-live="polite"></div><div id="recent"></div>
@@ -46,7 +47,7 @@
    <div id="toolbar">
     <div class="tabs"><button data-tab="feed" class="selected">讨论流</button><button data-tab="summary">阶段摘要</button><button data-tab="requirements">目标与要求</button></div>
     <div id="live"><i id="pulse"></i><span id="activity"></span></div>
-    <div id="modelBar"><button id="changeModels" class="link" aria-label="切换模型和强度"><span id="usedModels"></span> ⚙</button></div>
+    <div id="modelBar"><button id="changeModels" class="link" aria-label="切换模型、强度和速度"><span id="usedModels"></span> ⚙</button></div>
     <div class="tools"><button id="roomEdit" class="link">房间设置</button><select id="details" aria-label="过程详情"><option value="auto">过程详情</option><option value="all">详细展开</option><option value="compact">紧凑折叠</option></select><label><input type="checkbox" id="systems" checked>系统日志</label><button id="order" class="link">↓ 正序</button><button id="export" class="link">导出</button></div>
     <div id="actions"><button id="pause" class="secondary">⏸ 本轮后暂停</button><button id="stop" class="danger">⏹ 截停</button></div>
    </div>
@@ -57,9 +58,10 @@
    <div id="summary" class="scroll panel" hidden></div>
    <div id="requirements" class="scroll panel" hidden></div>
    <div id="approval" hidden><strong>待你确认</strong><span id="reason"></span><button id="approve">✅ 批准，按此推进</button></div>
+   <div id="noteImages" class="pasteTray" hidden></div>
    <div class="composer">
     <select id="target" aria-label="点名"><option value="auto">自动（交由调度者）</option><option value="dispatcher">@调度者</option><option value="executor">@执行者</option></select>
-    <button id="attach">🖼 附图</button>
+    <button id="attach" title="在输入框按 Ctrl+V 可直接粘贴截图">🖼 附图</button>
     <textarea id="note" rows="1" maxlength="12000" aria-label="补充要求"></textarea>
     <div class="row wrap"><div class="row" id="extend"><select id="resumeRange" aria-label="继续轮数"><option value="0">自动推进</option><option value="n">仅再跑 N 轮</option></select><input aria-label="续跑轮数" type="number" value="3" id="extra" min="1" hidden></div>
     <div class="row send"><span id="shortcut">Ctrl + Enter</span><button id="queue">💬 排队插话</button><button class="primary" id="submit"></button></div></div>
@@ -67,11 +69,12 @@
    </div>
   </section>
 </main>
+<dialog id="pastePreview"><button type="button" id="closePaste">关闭预览</button><img id="pasteFull" alt="待发送图片预览"></dialog>
 <dialog id="settingsRoom"><h2>房间设置</h2><div id="roomFields"></div><div class="row"><button id="closeRoom">关闭</button><button id="saveRoom" class="primary">保存设置</button></div></dialog>
 <dialog id="pickImage"><h2>引用项目图片</h2><p>选择项目或本房间中的图片，也可以粘贴相对路径。</p><input id="imagePath" placeholder="./Views/对比图.png"><div id="imageError"></div><div class="row"><button id="cancelImage">取消</button><button id="browseImage">浏览</button><button id="insertImage" class="primary">插入引用</button></div></dialog>
 <dialog id="lightbox"><div class="row"><span id="pictureTitle"></span><button id="zoom">原尺寸</button><button id="copyImage">复制路径</button><button id="closeImage" aria-label="关闭大图">×</button></div><div id="stage"><img id="original" alt="图片预览"></div><div class="row"><button id="prev">← 上一张</button><span id="position"></span><button id="next">下一张 →</button></div></dialog>
 <dialog id="usagePanel"><div class="row"><h2>账户剩余额度</h2><button class="icon" id="dismiss" aria-label="关闭额度详情">×</button></div><div id="usageDetails"></div></dialog>
-<dialog id="modelDialog"><h2>切换模型与思考强度</h2><p id="modelHelp"></p><div id="editModels" class="grid models"></div><div class="row"><button id="cancelModels">取消</button><button id="applyModels" class="primary">保存设置</button></div></dialog>
+<dialog id="modelDialog"><h2>模型、思考强度与速度</h2><p id="modelHelp"></p><div id="editModels" class="grid models"></div><div class="row"><button id="cancelModels">取消</button><button id="applyModels" class="primary">保存设置</button></div></dialog>
 <dialog id="confirm"><h2 id="question"></h2><p id="detail"></p><form method="dialog"><button value="cancel" autofocus>取消</button><button id="yes" value="yes"></button></form></dialog>
 <div id="toast" role="status" hidden></div>
 </body></html>
